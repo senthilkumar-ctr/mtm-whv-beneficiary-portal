@@ -214,6 +214,55 @@ export default {
     ["decrypt"]
   );
 
+
+
+async function getGoogleAccessToken(env) {
+  const savedToken = await env.DB.prepare(`
+    SELECT RefreshTokenEncrypted
+    FROM GoogleOAuthTokens
+    ORDER BY TokenID DESC
+    LIMIT 1
+  `).first();
+
+  if (!savedToken) {
+    throw new Error("Google Drive is not authorized.");
+  }
+
+  const refreshToken = await decryptToken(
+    savedToken.RefreshTokenEncrypted,
+    env.GOOGLE_TOKEN_ENCRYPTION_KEY
+  );
+
+  const response = await fetch(
+    "https://oauth2.googleapis.com/token",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: new URLSearchParams({
+        client_id: env.GOOGLE_CLIENT_ID,
+        client_secret: env.GOOGLE_CLIENT_SECRET,
+        refresh_token: refreshToken,
+        grant_type: "refresh_token"
+      })
+    }
+  );
+
+  const result = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      result.error_description ||
+      result.error ||
+      "Google access token request failed."
+    );
+  }
+
+  return result.access_token;
+}
+
+          
   const combined = base64ToBytes(encryptedToken);
   const iv = combined.slice(0, 12);
   const encrypted = combined.slice(12);
