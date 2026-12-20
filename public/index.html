@@ -3680,47 +3680,63 @@ async function loadAuthenticatedSession(token, isRestore) {
       document.querySelectorAll('.usr-dist-cb').forEach(cb => { cb.checked = checked; });
     }
 
-    async function handleAdminSaveUser(e) {
-      e.preventDefault();
-      const role = document.getElementById('usrRole').value;
-      const selectedDistricts = Array.from(document.querySelectorAll('.usr-dist-cb:checked')).map(cb => cb.value).join(',');
+async function handleAdminSaveUser(e) {
+  e.preventDefault();
 
-      const data = {
-        Email: document.getElementById('usrEmail').value.trim(),
-        DisplayName: document.getElementById('usrDisplayName').value.trim(),
-        Role: role,
-        Status: document.getElementById('usrStatus').value,
-        Password: document.getElementById('usrPassword').value,
-        Districts: role === 'ADMIN' ? 'ALL' : selectedDistricts
-      };
+  const role = document.getElementById('usrRole').value;
+  const selectedDistricts = Array.from(
+    document.querySelectorAll('.usr-dist-cb:checked')
+  ).map(cb => cb.value).join(',');
 
-      showSpinner('Saving user account...');
-      try {
-        const res = await callServer('adminSaveUser', appState.token, data);
-        if (!res || !res.ok) throw new Error(res && res.message ? res.message : 'Failed to save user.');
-        showToast(res.message);
-        resetAdminUserForm();
-        showAdminUserScreen('LIST');
-      } catch (err) {
-        const message = String(err && err.message ? err.message : err);
-        if (/session expired/i.test(message)) {
-          showToast('Your login session has expired. Please sign in again; the user form has been kept.', true);
-          openLoginModal();
-        } else {
-          showToast(message, true);
-        }
-      } finally {
-        hideSpinner();
-      }
+  const data = {
+    Email: document.getElementById('usrEmail').value.trim(),
+    DisplayName: document.getElementById('usrDisplayName').value.trim(),
+    Role: role,
+    Status: document.getElementById('usrStatus').value,
+    Districts: role === 'ADMIN' ? 'ALL' : selectedDistricts
+  };
+
+  if (!data.Email || !data.DisplayName || !data.Role) {
+    showToast('Please enter name, email and role.', true);
+    return;
+  }
+
+  showSpinner('Saving user account...');
+
+  try {
+    const response = await fetch('/api/admin/users', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + appState.token
+      },
+      body: JSON.stringify(data)
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || !result.success) {
+      throw new Error(result.message || 'Unable to save staff account.');
     }
 
-    let adminRolesCache = [];
-    async function showRoleManagement(){
-      document.getElementById('adminUserListScreen').classList.add('hidden');
-      document.getElementById('adminUserFormScreen').classList.add('hidden');
-      document.getElementById('roleManagementScreen').classList.remove('hidden');
-      await loadAdminRoles();
+    showToast(result.message || 'Staff account saved successfully.');
+
+    resetAdminUserForm();
+
+    await loadAdminUsers();
+
+    showAdminUserScreen('LIST');
+
+  } catch (err) {
+    showToast(err.message || 'Failed to save staff account.', true);
+
+    if (/session expired/i.test(err.message || '')) {
+      openLoginModal();
     }
+  } finally {
+    hideSpinner();
+  }
+}
 
     async function loadAdminRoles() {
     const box = document.getElementById('roleList');
