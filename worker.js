@@ -1067,6 +1067,85 @@ export default {
       }
     }
 
+     // -----------------------------------------------------
+// ADMIN: LIST ACTIVE ROLES
+// -----------------------------------------------------
+
+if (
+  url.pathname === "/api/admin/roles" &&
+  request.method === "GET"
+) {
+  try {
+    const staff = await getStaffFromSession(
+      request,
+      env,
+      { extend: true }
+    );
+
+    if (!staff) {
+      return sessionExpiredResponse();
+    }
+
+    if (
+      String(staff.Role || "").toUpperCase() !== "ADMIN"
+    ) {
+      return Response.json({
+        success: false,
+        message: "Administrator access required."
+      }, { status: 403 });
+    }
+
+    const result = await env.DB.prepare(`
+      SELECT
+        RoleId,
+        RoleName,
+        Description,
+        BaseRole,
+        PermissionsJson,
+        Status,
+        IsSystem
+      FROM Role_Master
+      WHERE Status = 'ACTIVE'
+      ORDER BY RoleId
+    `).all();
+
+    const roles = (result.results || []).map(role => {
+      let permissions = {};
+
+      try {
+        permissions = JSON.parse(role.PermissionsJson || "{}");
+      } catch (error) {
+        permissions = {};
+      }
+
+      return {
+        RoleId: role.RoleId,
+        RoleName: role.RoleName,
+        Description: role.Description,
+        BaseRole: role.BaseRole,
+        Permissions: permissions,
+        Status: role.Status,
+        IsSystem: Number(role.IsSystem) === 1
+      };
+    });
+
+    return Response.json({
+      success: true,
+      roles
+    }, {
+      headers: {
+        "Cache-Control": "no-store"
+      }
+    });
+
+  } catch (error) {
+    return Response.json({
+      success: false,
+      message: error.message
+    }, { status: 500 });
+  }
+}
+     
     // -----------------------------------------------------
     // STAFF LOGOUT
     // -----------------------------------------------------
