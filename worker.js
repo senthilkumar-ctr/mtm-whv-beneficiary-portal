@@ -124,6 +124,51 @@ export default {
       }
     }
 
+
+    // Application tracking API
+if (url.pathname === "/api/track" && request.method === "GET") {
+  try {
+    const applicationNumber =
+      url.searchParams.get("applicationNumber");
+
+    if (!applicationNumber) {
+      return Response.json({
+        success: false,
+        message: "Application number is required"
+      }, { status: 400 });
+    }
+
+    const result = await env.DB.prepare(`
+      SELECT
+        ApplicationNumber,
+        FullName,
+        District,
+        Scheme,
+        Status,
+        CreatedAt
+      FROM BeneficiaryApplications
+      WHERE ApplicationNumber = ?
+    `).bind(applicationNumber.trim()).first();
+
+    if (!result) {
+      return Response.json({
+        success: false,
+        message: "Application not found"
+      }, { status: 404 });
+    }
+
+    return Response.json({
+      success: true,
+      application: result
+    });
+
+  } catch (error) {
+    return Response.json({
+      success: false,
+      message: error.message
+    }, { status: 500 });
+  }
+}
     // Serve website files
     return env.ASSETS.fetch(request);
   }
