@@ -1,0 +1,12 @@
+name = "mtm-whv-beneficiary-portal"
+main = "worker.js"
+compatibility_date = "2026-12-20"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mtm-whv-database"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
