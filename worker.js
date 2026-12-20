@@ -140,6 +140,70 @@ if (url.pathname === "/api/google/oauth/start") {
       }
     }
 
+    // Google OAuth callback
+if (url.pathname === "/api/google/oauth/callback") {
+  try {
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state");
+
+    if (!code || !state) {
+      throw new Error("Authorization code or state is missing.");
+    }
+
+    const savedState = await env.DB.prepare(`
+      SELECT State FROM GoogleOAuthStates WHERE State = ?
+    `).bind(state).first();
+
+    if (!savedState) {
+      throw new Error("Invalid or expired authorization state.");
+    }
+
+    await env.DB.prepare(`
+      DELETE FROM GoogleOAuthStates WHERE State = ?
+    `).bind(state).run();
+
+    const tokenResponse = await fetch(
+      "https://oauth2.googleapis.com/token",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          code,
+          client_id: env.GOOGLE_CLIENT_ID,
+          client_secret: env.GOOGLE_CLIENT_SECRET,
+          redirect_uri: env.GOOGLE_REDIRECT_URI,
+          grant_type: "authorization_code"
+        })
+      }
+    );
+
+    const tokens = await tokenResponse.json();
+
+    if (!tokenResponse.ok) {
+      throw new Error(
+        tokens.error_description || tokens.error || "Google token exchange failed."
+      );
+    }
+
+    if (!tokens.refresh_token) {
+      throw new Error("Google did not return a refresh token. Please authorize again.");
+    }
+
+    return Response.json({
+      success: true,
+      message: "Google authorization successful. Save the refresh token as a Cloudflare secret.",
+      refresh_token: tokens.refresh_token
+    });
+
+  } catch (error) {
+    return Response.json({
+      success: false,
+      message: error.message
+    }, { status: 400 });
+  }
+}
     // Beneficiary registration API
     if (url.pathname === "/api/register" && request.method === "POST") {
       try {
