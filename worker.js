@@ -993,6 +993,80 @@ export default {
       }
     }
 
+     
+    // -----------------------------------------------------
+    // ADMIN: LIST STAFF ACCOUNTS
+    // -----------------------------------------------------
+
+    if (
+      url.pathname === "/api/admin/users" &&
+      request.method === "GET"
+    ) {
+
+      try {
+        // Validate the real Cloudflare login session.
+        const staff = await getStaffFromSession(
+          request,
+          env,
+          { extend: true }
+        );
+
+        if (!staff) {
+          return sessionExpiredResponse();
+        }
+
+        // Only administrator can view staff accounts.
+        if (
+          String(staff.Role || "").toUpperCase() !== "ADMIN"
+        ) {
+          return Response.json({
+            success: false,
+            message: "Administrator access required."
+          }, { status: 403 });
+        }
+
+        // Read actual staff accounts from D1.
+        const result = await env.DB.prepare(`
+          SELECT
+            StaffID,
+            FullName,
+            Email,
+            Role,
+            IsActive,
+            CreatedAt
+          FROM StaffUsers
+          ORDER BY StaffID
+        `).all();
+
+        const users = (result.results || []).map(user => ({
+          StaffID: user.StaffID,
+          DisplayName: user.FullName,
+          Email: user.Email,
+          Role: user.Role,
+          Districts: "",
+          Status: Number(user.IsActive) === 1
+            ? "ACTIVE"
+            : "INACTIVE",
+          CreatedAt: user.CreatedAt
+        }));
+
+        return Response.json({
+          success: true,
+          users
+        }, {
+          headers: {
+            "Cache-Control": "no-store"
+          }
+        });
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, { status: 500 });
+      }
+    }
+
     // -----------------------------------------------------
     // STAFF LOGOUT
     // -----------------------------------------------------
