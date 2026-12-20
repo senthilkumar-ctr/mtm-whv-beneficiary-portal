@@ -2585,33 +2585,60 @@ async function handleSendLoginOtp(isResend = false) {
       }, 10 * 60 * 1000);
     }
 
-    async function loadAuthenticatedSession(token, isRestore) {
-      showSpinner('Loading Staff Dashboard...');
-      try {
-        const data = await callServer('getAppData', token);
-        if (!data || !data.ok) throw new Error('Session expired.');
 
-        appState.user = data.user;
+async function loadAuthenticatedSession(token, isRestore) {
+    try {
+        const response = await fetch('/api/staff/app-data', {
+            method: 'GET',
+            headers: {
+                Authorization: 'Bearer ' + token
+            }
+        });
+
+        const data = await response.json();
+
+        if (!response.ok || !data.success) {
+            throw new Error(data.message || 'Session expired.');
+        }
+
+        appState.token = token;
+        sessionStorage.setItem('ASHA_PORTAL_TOKEN', token);
+
+        appState.user = {
+            ...data.user,
+            name: data.user.name || data.user.fullName,
+            role: String(data.user.role || '').toUpperCase()
+        };
+
         startSessionHeartbeat();
+
         appState.allowedDistricts = data.districts || FALLBACK_DISTRICTS.slice();
         appState.districts = data.allDistricts || FALLBACK_DISTRICTS.slice();
+
         if (data.locationMaster && data.locationMaster.length) {
-          appState.locationMaster = data.locationMaster;
+            appState.locationMaster = data.locationMaster;
         }
 
         populateAllDistrictSelects();
-        configureHeaderForUser(data.user);
+        configureHeaderForUser(appState.user);
+
         await refreshRecordsQueue();
-      } catch (err) {
+
+        return true;
+
+    } catch (err) {
         sessionStorage.removeItem('ASHA_PORTAL_TOKEN');
         appState.token = '';
         appState.user = null;
-        if (!isRestore) showToast(err.message, true);
-      } finally {
-        hideSpinner();
-      }
-    }
 
+        if (!isRestore) {
+            showToast(err.message || 'Session expired.', true);
+        }
+
+        return false;
+    }
+}
+    
     function configureHeaderForUser(user) {
       document.getElementById('loggedOutControls').classList.add('hidden');
       document.getElementById('loggedInControls').classList.remove('hidden');
