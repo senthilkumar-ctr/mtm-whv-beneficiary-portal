@@ -2637,33 +2637,58 @@ async function handleStaffLoginSubmit(e) {
       }, 10 * 60 * 1000);
     }
 
-    async function loadAuthenticatedSession(token, isRestore) {
-      showSpinner('Loading Staff Dashboard...');
-      try {
-        const data = await callServer('getAppData', token);
-        if (!data || !data.ok) throw new Error('Session expired.');
+async function loadAuthenticatedSession(token, isRestore) {
+  showSpinner('Loading Staff Dashboard...');
 
-        appState.user = data.user;
-        startSessionHeartbeat();
-        appState.allowedDistricts = data.districts || FALLBACK_DISTRICTS.slice();
-        appState.districts = data.allDistricts || FALLBACK_DISTRICTS.slice();
-        if (data.locationMaster && data.locationMaster.length) {
-          appState.locationMaster = data.locationMaster;
-        }
-
-        populateAllDistrictSelects();
-        configureHeaderForUser(data.user);
-        await refreshRecordsQueue();
-      } catch (err) {
-        sessionStorage.removeItem('ASHA_PORTAL_TOKEN');
-        appState.token = '';
-        appState.user = null;
-        if (!isRestore) showToast(err.message, true);
-      } finally {
-        hideSpinner();
+  try {
+    const response = await fetch('/api/staff/app-data', {
+      method: 'GET',
+      headers: {
+        'Authorization': 'Bearer ' + token
       }
+    });
+
+    const data = await response.json();
+
+    if (!response.ok || !data.success) {
+      throw new Error(data.message || 'Session expired.');
     }
 
+    appState.token = token;
+    sessionStorage.setItem('ASHA_PORTAL_TOKEN', token);
+
+    appState.user = data.user;
+
+    startSessionHeartbeat();
+
+    appState.allowedDistricts =
+      data.districts || FALLBACK_DISTRICTS.slice();
+
+    appState.districts =
+      data.allDistricts || FALLBACK_DISTRICTS.slice();
+
+    if (data.locationMaster && data.locationMaster.length) {
+      appState.locationMaster = data.locationMaster;
+    }
+
+    populateAllDistrictSelects();
+    configureHeaderForUser(data.user);
+
+    await refreshRecordsQueue();
+
+  } catch (err) {
+    sessionStorage.removeItem('ASHA_PORTAL_TOKEN');
+    appState.token = '';
+    appState.user = null;
+
+    if (!isRestore) {
+      showToast(err.message, true);
+    }
+
+  } finally {
+    hideSpinner();
+  }
+}
     function configureHeaderForUser(user) {
       document.getElementById('loggedOutControls').classList.add('hidden');
       document.getElementById('loggedInControls').classList.remove('hidden');
