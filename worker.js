@@ -1,7 +1,9 @@
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    // API health check
     if (url.pathname === "/api/health") {
       return Response.json({
         success: true,
@@ -9,6 +11,7 @@ export default {
       });
     }
 
+    // D1 database connection test
     if (url.pathname === "/api/db-test") {
       try {
         const result = await env.DB.prepare(
@@ -28,36 +31,39 @@ export default {
       }
     }
 
-    return env.ASSETS.fetch(request);
+    // D1 database schema
     if (url.pathname === "/api/db-schema") {
-  try {
-    const tables = [
-      "StaffUsers",
-      "BeneficiaryApplications",
-      "ApplicationDocuments",
-      "ApplicationStatusHistory"
-    ];
+      try {
+        const tables = [
+          "StaffUsers",
+          "BeneficiaryApplications",
+          "ApplicationDocuments",
+          "ApplicationStatusHistory"
+        ];
 
-    const schema = {};
+        const schema = {};
 
-    for (const table of tables) {
-      const result = await env.DB.prepare(
-        `PRAGMA table_info("${table}")`
-      ).all();
+        for (const table of tables) {
+          const result = await env.DB.prepare(
+            `PRAGMA table_info("${table}")`
+          ).all();
 
-      schema[table] = result.results;
+          schema[table] = result.results;
+        }
+
+        return Response.json({
+          success: true,
+          schema
+        });
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, { status: 500 });
+      }
     }
 
-    return Response.json({
-      success: true,
-      schema
-    });
-  } catch (error) {
-    return Response.json({
-      success: false,
-      message: error.message
-    }, { status: 500 });
-  }
-}
+    // Serve website files
+    return env.ASSETS.fetch(request);
   }
 };
