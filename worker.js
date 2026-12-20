@@ -750,3 +750,45 @@ export default {
 
   }
 };
+
+
+async function uploadToGoogleDrive(env, file) {
+    const accessToken = await getGoogleAccessToken(env);
+
+    const metadata = {
+        name: file.name,
+        parents: [env.GOOGLE_DRIVE_FOLDER_ID]
+    };
+
+    const boundary = "-------mtmwhvboundary";
+
+    const body =
+        `--${boundary}\r\n` +
+        `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+        JSON.stringify(metadata) +
+        `\r\n--${boundary}\r\n` +
+        `Content-Type: ${file.type || "application/octet-stream"}\r\n` +
+        `Content-Transfer-Encoding: base64\r\n\r\n` +
+        file.base64 +
+        `\r\n--${boundary}--`;
+
+    const response = await fetch(
+        "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType",
+        {
+            method: "POST",
+            headers: {
+                Authorization: `Bearer ${accessToken}`,
+                "Content-Type": `multipart/related; boundary=${boundary}`
+            },
+            body
+        }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok) {
+        throw new Error(result.error?.message || "Google Drive upload failed");
+    }
+
+    return result;
+}
