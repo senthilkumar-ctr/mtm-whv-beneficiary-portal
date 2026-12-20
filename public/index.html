@@ -3721,13 +3721,80 @@ async function loadAuthenticatedSession(token, isRestore) {
       document.getElementById('roleManagementScreen').classList.remove('hidden');
       await loadAdminRoles();
     }
-    async function loadAdminRoles(){
-      const box=document.getElementById('roleList'); box.innerHTML='<p class="p-4 text-slate-500">Loading roles...</p>';
-      try{const r=await callServer('adminListRoles',appState.token); if(!r||!r.ok) throw new Error(r?.message||'Unable to load roles.'); adminRolesCache=r.roles||[];
-        box.innerHTML=`<table class="min-w-full text-sm"><thead><tr class="text-left border-b"><th class="p-2">Role</th><th class="p-2">Base</th><th class="p-2">Permissions</th><th class="p-2">Status</th><th class="p-2">Action</th></tr></thead><tbody>${adminRolesCache.map((r,i)=>`<tr class="border-b"><td class="p-2 font-bold">${escapeHtml(r.RoleName)}</td><td class="p-2">${escapeHtml(r.BaseRole)}</td><td class="p-2">${escapeHtml(Object.keys(r.Permissions||{}).filter(k=>r.Permissions[k]).join(', '))}</td><td class="p-2">${escapeHtml(r.Status)}</td><td class="p-2">${r.IsSystem?'System':`<button type="button" onclick="editCustomRole(${i})" class="text-mtm-700 font-bold mr-2">Edit</button><button type="button" onclick="deleteCustomRole('${r.RoleId}')" class="text-rose-600 font-bold">Delete</button>`}</td></tr>`).join('')}</tbody></table>`;
-        const sel=document.getElementById('usrRole'); if(sel){const current=sel.value; sel.innerHTML=adminRolesCache.filter(r=>r.Status==='ACTIVE').map(r=>`<option value="${escapeHtml(r.RoleName)}">${escapeHtml(r.RoleName)}</option>`).join(''); if([...sel.options].some(o=>o.value===current))sel.value=current; toggleAdminDistrictPicker();}
-      }catch(e){box.innerHTML=`<p class="p-4 text-rose-600">${escapeHtml(e.message)}</p>`;}
+
+    async function loadAdminRoles() {
+    const box = document.getElementById('roleList');
+    box.innerHTML = '<p class="p-4 text-slate-500">Loading roles...</p>';
+
+    try {
+        const response = await fetch('/api/admin/roles', {
+            method: 'GET',
+            headers: {
+                Authorization: 'Bearer ' + appState.token
+            }
+        });
+
+        const r = await response.json();
+
+        if (!response.ok || !r.success) {
+            throw new Error(r.message || 'Unable to load roles.');
+        }
+
+        adminRolesCache = r.roles || [];
+
+        box.innerHTML = `
+            <table class="min-w-full text-sm">
+                <thead>
+                    <tr class="text-left border-b">
+                        <th class="p-2">Role</th>
+                        <th class="p-2">Base</th>
+                        <th class="p-2">Permissions</th>
+                        <th class="p-2">Status</th>
+                        <th class="p-2">Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${adminRolesCache.map((r, i) => `
+                        <tr class="border-b">
+                            <td class="p-2 font-bold">${escapeHtml(r.RoleName)}</td>
+                            <td class="p-2">${escapeHtml(r.BaseRole)}</td>
+                            <td class="p-2">${escapeHtml(Object.keys(r.Permissions || {}).filter(k => r.Permissions[k]).join(', '))}</td>
+                            <td class="p-2">${escapeHtml(r.Status)}</td>
+                            <td class="p-2">${r.IsSystem ? 'System' : `
+                                <button type="button" onclick="editCustomRole(${i})" class="text-mtm-700 font-bold mr-2">Edit</button>
+                                <button type="button" onclick="deleteCustomRole('${r.RoleId}')" class="text-rose-600 font-bold">Delete</button>
+                            `}</td>
+                        </tr>
+                    `).join('')}
+                </tbody>
+            </table>
+        `;
+
+        const sel = document.getElementById('usrRole');
+
+        if (sel) {
+            const current = sel.value;
+
+            sel.innerHTML = adminRolesCache
+                .filter(r => r.Status === 'ACTIVE')
+                .map(r => `
+                    <option value="${escapeHtml(r.RoleName)}">
+                        ${escapeHtml(r.RoleName)}
+                    </option>
+                `).join('');
+
+            if ([...sel.options].some(o => o.value === current)) {
+                sel.value = current;
+            }
+
+            toggleAdminDistrictPicker();
+        }
+
+    } catch (e) {
+        box.innerHTML = `<p class="p-4 text-rose-600">${escapeHtml(e.message)}</p>`;
     }
+}
+    
     function resetRoleForm(){const f=document.getElementById('roleForm'); f.reset(); document.getElementById('roleId').value=''; f.classList.remove('hidden');}
     function editCustomRole(i){const r=adminRolesCache[i]; if(!r)return; resetRoleForm(); document.getElementById('roleId').value=r.RoleId; document.getElementById('roleName').value=r.RoleName; document.getElementById('roleName').readOnly=true; document.getElementById('roleBase').value=r.BaseRole; document.getElementById('roleStatus').value=r.Status; document.getElementById('roleDescription').value=r.Description||''; document.getElementById('permDataEntry').checked=!!r.Permissions.DATA_ENTRY; document.getElementById('permVerification').checked=!!r.Permissions.VERIFICATION; document.getElementById('permUpdate').checked=!!r.Permissions.UPDATE_USER;}
     async function saveCustomRole(e){e.preventDefault(); const data={RoleId:document.getElementById('roleId').value,RoleName:document.getElementById('roleName').value,BaseRole:document.getElementById('roleBase').value,Status:document.getElementById('roleStatus').value,Description:document.getElementById('roleDescription').value,Permissions:{DATA_ENTRY:document.getElementById('permDataEntry').checked,VERIFICATION:document.getElementById('permVerification').checked,UPDATE_USER:document.getElementById('permUpdate').checked}}; try{const r=await callServer('adminSaveRole',appState.token,data); if(!r?.ok)throw new Error(r?.message||'Save failed'); showToast(r.message); document.getElementById('roleForm').classList.add('hidden'); document.getElementById('roleName').readOnly=false; await loadAdminRoles();}catch(err){showToast(err.message,true);}}
