@@ -7,6 +7,42 @@ function maskAadhaar(value) {
 
   return "XXXX XXXX " + digits.slice(-4);
 }
+function maskRationCard(value) {
+  const card = String(value || "").trim().toUpperCase();
+
+  if (card.length < 4) {
+    throw new Error("Invalid ration card number");
+  }
+
+  return "XXXX XXXX " + card.slice(-4);
+}
+async function saveFamilyMembers(env, applicationID, familyMembers) {
+  if (!Array.isArray(familyMembers)) {
+    throw new Error("Invalid family members data");
+  }
+
+  for (const member of familyMembers) {
+    await env.DB.prepare(`
+      INSERT INTO FamilyMembers
+      (
+        ApplicationID,
+        FamilyMemberName,
+        Relationship,
+        Gender,
+        DateOfBirth,
+        WorkerCategory
+      )
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).bind(
+      applicationID,
+      String(member.FamilyMemberName || "").trim(),
+      String(member.Relationship || "").trim(),
+      String(member.Gender || "").trim(),
+      String(member.DateOfBirth || "").trim(),
+      String(member.WorkerCategory || "").trim()
+    ).run();
+  }
+}
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
