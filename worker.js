@@ -274,11 +274,11 @@ export default {
           "code"
         );
 
-        googleURL.searchParams.set(
-          "scope",
-          "https://www.googleapis.com/auth/drive"
-        );
-
+         googleURL.searchParams.set(
+  "scope",
+  "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/gmail.send"
+);
+         
         googleURL.searchParams.set(
           "access_type",
           "offline"
