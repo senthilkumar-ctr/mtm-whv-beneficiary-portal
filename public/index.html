@@ -2450,42 +2450,66 @@ function handleDocSelect(input, docKey, scope) {
       target.classList.remove('hidden');
     }
 
-    async function handleSendLoginOtp(isResend = false) {
-      const email = document.getElementById('loginEmail').value.trim().toLowerCase();
-      const sendBtn = document.getElementById('sendLoginOtpBtn');
-      const resendBtn = document.getElementById('resendLoginOtpBtn');
-      const verifyBtn = document.getElementById('verifyLoginOtpBtn');
-      const otpSection = document.getElementById('otpEntrySection');
+    
+    
+    
+async function handleSendLoginOtp(isResend = false) {
+  const email = document.getElementById('loginEmail').value.trim().toLowerCase();
+  const sendBtn = document.getElementById('sendLoginOtpBtn');
+  const resendBtn = document.getElementById('resendLoginOtpBtn');
+  const verifyBtn = document.getElementById('verifyLoginOtpBtn');
+  const otpSection = document.getElementById('otpEntrySection');
 
-      showLoginMessage('', false);
-      if (!email) {
-        showLoginMessage('Enter your registered email address.', true);
-        document.getElementById('loginEmail').focus();
-        return;
-      }
+  showLoginMessage('', false);
 
-      sendBtn.disabled = true;
-      resendBtn.disabled = true;
-      showSpinner('Sending login OTP to your registered email...');
-      try {
-        const res = await callServer('sendStaffLoginOtp', email);
-        if (!res || !res.ok) throw new Error(res && res.message ? res.message : 'Unable to send OTP.');
-        otpSection.classList.remove('hidden');
-        verifyBtn.classList.remove('hidden');
-        verifyBtn.disabled = false;
-        sendBtn.classList.add('hidden');
-        resendBtn.classList.remove('hidden');
-        showLoginMessage(res.message || 'OTP sent. Please check your email.', false);
-        document.getElementById('loginOtp').focus();
-      } catch (err) {
-        showLoginMessage(err.message || 'Unable to send OTP.', true);
-        sendBtn.classList.remove('hidden');
-      } finally {
-        sendBtn.disabled = false;
-        resendBtn.disabled = false;
-        hideSpinner();
-      }
+  if (!email) {
+    showLoginMessage('Enter your registered email address.', true);
+    document.getElementById('loginEmail').focus();
+    return;
+  }
+
+  sendBtn.disabled = true;
+  resendBtn.disabled = true;
+  showSpinner('Sending login OTP to your registered email...');
+
+  try {
+    const response = await fetch('/api/staff/send-otp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ email })
+    });
+
+    const res = await response.json();
+
+    if (!response.ok || res.success === false || res.ok === false) {
+      throw new Error(res.message || 'Unable to send OTP.');
     }
+
+    otpSection.classList.remove('hidden');
+    verifyBtn.classList.remove('hidden');
+    verifyBtn.disabled = false;
+    sendBtn.classList.add('hidden');
+    resendBtn.classList.remove('hidden');
+
+    showLoginMessage(
+      res.message || 'OTP sent. Please check your email.',
+      false
+    );
+
+    document.getElementById('loginOtp').focus();
+
+  } catch (err) {
+    showLoginMessage(err.message || 'Unable to send OTP.', true);
+    sendBtn.classList.remove('hidden');
+
+  } finally {
+    sendBtn.disabled = false;
+    resendBtn.disabled = false;
+    hideSpinner();
+  }
+}
 
     async function handleStaffLoginSubmit(e) {
       e.preventDefault();
