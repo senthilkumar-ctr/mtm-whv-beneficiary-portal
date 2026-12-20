@@ -199,6 +199,34 @@ export default {
           env.GOOGLE_TOKEN_ENCRYPTION_KEY
         );
 
+        async function decryptToken(encryptedToken, secret) {
+  const keyBytes = base64ToBytes(secret);
+
+  if (keyBytes.length !== 32) {
+    throw new Error("Encryption key must be 32 bytes.");
+  }
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    "AES-GCM",
+    false,
+    ["decrypt"]
+  );
+
+  const combined = base64ToBytes(encryptedToken);
+  const iv = combined.slice(0, 12);
+  const encrypted = combined.slice(12);
+
+  const decrypted = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv },
+    key,
+    encrypted
+  );
+
+  return new TextDecoder().decode(decrypted);
+}
+        
         await env.DB.prepare(`
           DELETE FROM GoogleOAuthTokens
         `).run();
