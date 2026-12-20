@@ -760,17 +760,34 @@ async function uploadToGoogleDrive(env, file) {
         parents: [env.GOOGLE_DRIVE_FOLDER_ID]
     };
 
-    const boundary = "-------mtmwhvboundary";
+    const boundary = "mtmwhvboundary";
 
-    const body =
+    const fileBytes = Uint8Array.from(
+        atob(file.base64),
+        c => c.charCodeAt(0)
+    );
+
+    const encoder = new TextEncoder();
+
+    const header =
         `--${boundary}\r\n` +
         `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
         JSON.stringify(metadata) +
         `\r\n--${boundary}\r\n` +
-        `Content-Type: ${file.type || "application/octet-stream"}\r\n` +
-        `Content-Transfer-Encoding: base64\r\n\r\n` +
-        file.base64 +
-        `\r\n--${boundary}--`;
+        `Content-Type: ${file.type || "application/octet-stream"}\r\n\r\n`;
+
+    const footer = `\r\n--${boundary}--`;
+
+    const headerBytes = encoder.encode(header);
+    const footerBytes = encoder.encode(footer);
+
+    const body = new Uint8Array(
+        headerBytes.length + fileBytes.length + footerBytes.length
+    );
+
+    body.set(headerBytes, 0);
+    body.set(fileBytes, headerBytes.length);
+    body.set(footerBytes, headerBytes.length + fileBytes.length);
 
     const response = await fetch(
         "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType",
