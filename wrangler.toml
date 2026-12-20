@@ -9,4 +9,4 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "mtm-whv-database"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "9744b5d4-e697-4e05-916d-b69b693c8442"
