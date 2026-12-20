@@ -1,4 +1,12 @@
+function maskAadhaar(value) {
+  const digits = String(value || "").replace(/\D/g, "");
 
+  if (digits.length !== 12) {
+    throw new Error("Invalid Aadhaar number");
+  }
+
+  return "XXXX XXXX " + digits.slice(-4);
+}
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
