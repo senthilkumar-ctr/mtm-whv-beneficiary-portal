@@ -1389,14 +1389,40 @@
             serverMethod.apply(runner, args);
           }
         } else {
-          // Graceful local browser simulation when previewed outside Google Apps Script
-          setTimeout(() => {
-            try {
-              resolve(mockServerHandler(fnName, ...args));
-            } catch (e) {
-              reject(e);
-            }
-          }, 350);
+        
+// Cloudflare API calls
+if (fnName === 'adminListUsers') {
+  fetch('/api/admin/users', {
+    method: 'GET',
+    headers: {
+      'Authorization': 'Bearer ' + (appState.token || '')
+    }
+  })
+    .then(async response => {
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.message || 'Unable to load staff accounts.');
+      }
+
+      resolve({
+        ok: true,
+        users: result.users || []
+      });
+    })
+    .catch(reject);
+
+} else {
+  // Existing mock simulation for other functions
+  setTimeout(() => {
+    try {
+      resolve(mockServerHandler(fnName, ...args));
+    } catch (e) {
+      reject(e);
+    }
+  }, 350);
+}
+ 
         }
       });
     }
