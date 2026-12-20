@@ -2552,18 +2552,6 @@ async function handleStaffLoginSubmit(e) {
     return;
   }
 
-  verifyBtn.disabled = true;
-  showSpinner('Verifying administrator OTP...');
-
-  try {
-    const response = await fetch('/api/staff/verify-otp', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ email, otp })
-    });
-
     const res = await response.json();
 
     if (!response.ok || !res.success) {
