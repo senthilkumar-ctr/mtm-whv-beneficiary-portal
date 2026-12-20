@@ -490,6 +490,94 @@ export default {
       }
     }
 
+
+
+     if (
+  url.pathname === "/api/staff/send-otp" &&
+  request.method === "POST"
+) {
+  try {
+    const data = await request.json();
+    const email = String(data.email || "").trim().toLowerCase();
+
+    if (!email) {
+      return Response.json({
+        success: false,
+        message: "Staff email is required."
+      }, { status: 400 });
+    }
+
+    const staff = await env.DB.prepare(`
+      SELECT StaffID, FullName, Email, Role
+      FROM StaffUsers
+      WHERE LOWER(Email) = ?
+        AND IsActive = 1
+      LIMIT 1
+    `).bind(email).first();
+
+    if (!staff) {
+      return Response.json({
+        success: false,
+        message: "Active staff account not found."
+      }, { status: 404 });
+    }
+
+    const otp = String(
+      crypto.getRandomValues(new Uint32Array(1))[0] % 1000000
+    ).padStart(6, "0");
+
+    const gmailToken = await getGoogleAccessToken(env);
+
+    const message = [
+      `To: ${staff.Email}`,
+      "Subject: MTM-WHV Staff Login OTP",
+      "MIME-Version: 1.0",
+      "Content-Type: text/plain; charset=UTF-8",
+      "",
+      `Dear ${staff.FullName},`,
+      "",
+      `Your MTM-WHV Staff Login OTP is: ${otp}`,
+      "",
+      "This OTP is valid for 5 minutes.",
+      "Do not share this OTP with anyone."
+    ].join("\r\n");
+
+    const encodedMessage = btoa(
+      String.fromCharCode(
+        ...new TextEncoder().encode(message)
+      )
+    ).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+    const gmailResponse = await fetch(
+      "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${gmailToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          raw: encodedMessage
+        })
+      }
+    );
+
+    if (!gmailResponse.ok) {
+      throw new Error("Gmail could not send the OTP.");
+    }
+
+    return Response.json({
+      success: true,
+      message: "OTP email sent successfully."
+    });
+
+  } catch (error) {
+    return Response.json({
+      success: false,
+      message: error.message
+    }, { status: 500 });
+  }
+}
     // -----------------------------------------------------
     // API HEALTH CHECK
     // -----------------------------------------------------
