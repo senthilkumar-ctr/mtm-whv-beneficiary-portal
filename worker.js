@@ -47,6 +47,39 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+
+// Google OAuth authorization start
+if (url.pathname === "/api/google/oauth/start") {
+  try {
+    const state = crypto.randomUUID();
+
+    await env.DB.prepare(`
+      INSERT INTO GoogleOAuthStates (State)
+      VALUES (?)
+    `).bind(state).run();
+
+    const googleURL = new URL(
+      "https://accounts.google.com/o/oauth2/v2/auth"
+    );
+
+    googleURL.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);
+    googleURL.searchParams.set("redirect_uri", env.GOOGLE_REDIRECT_URI);
+    googleURL.searchParams.set("response_type", "code");
+    googleURL.searchParams.set("scope", "https://www.googleapis.com/auth/drive");
+    googleURL.searchParams.set("access_type", "offline");
+    googleURL.searchParams.set("prompt", "consent");
+    googleURL.searchParams.set("state", state);
+
+    return Response.redirect(googleURL.toString(), 302);
+
+  } catch (error) {
+    return Response.json({
+      success: false,
+      message: error.message
+    }, { status: 500 });
+  }
+}
+    
     // API health check
     if (url.pathname === "/api/health") {
       return Response.json({
