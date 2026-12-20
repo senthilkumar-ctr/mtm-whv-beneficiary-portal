@@ -2,6 +2,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    // API health check
     if (url.pathname === "/api/health") {
       return Response.json({
         success: true,
@@ -10,10 +11,7 @@ export default {
       });
     }
 
-    return new Response("MTM-WHV Beneficiary Portal API", {
-      headers: {
-        "Content-Type": "text/plain"
-      }
-    });
+    // Serve website files
+    return env.ASSETS.fetch(request);
   }
 };
