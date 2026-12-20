@@ -29,5 +29,35 @@ export default {
     }
 
     return env.ASSETS.fetch(request);
+    if (url.pathname === "/api/db-schema") {
+  try {
+    const tables = [
+      "StaffUsers",
+      "BeneficiaryApplications",
+      "ApplicationDocuments",
+      "ApplicationStatusHistory"
+    ];
+
+    const schema = {};
+
+    for (const table of tables) {
+      const result = await env.DB.prepare(
+        `PRAGMA table_info("${table}")`
+      ).all();
+
+      schema[table] = result.results;
+    }
+
+    return Response.json({
+      success: true,
+      schema
+    });
+  } catch (error) {
+    return Response.json({
+      success: false,
+      message: error.message
+    }, { status: 500 });
+  }
+}
   }
 };
