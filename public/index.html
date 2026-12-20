@@ -2511,17 +2511,69 @@ async function handleSendLoginOtp(isResend = false) {
   }
 }
 
-    async function handleStaffLoginSubmit(e) {
-      e.preventDefault();
-      const email = document.getElementById('loginEmail').value.trim().toLowerCase();
-      const otp = document.getElementById('loginOtp').value.trim();
-      const verifyBtn = document.getElementById('verifyLoginOtpBtn');
+    
+async function handleStaffLoginSubmit(e) {
+  e.preventDefault();
 
-      showLoginMessage('', false);
-      if (!/^[0-9]{6}$/.test(otp)) {
-        showLoginMessage('Enter the 6-digit OTP sent to your email.', true);
-        return;
-      }
+  const email = document.getElementById('loginEmail').value.trim().toLowerCase();
+  const otp = document.getElementById('loginOtp').value.trim();
+  const verifyBtn = document.getElementById('verifyLoginOtpBtn');
+
+  showLoginMessage('', false);
+
+  if (!/^[0-9]{6}$/.test(otp)) {
+    showLoginMessage('Enter the 6-digit OTP.', true);
+    return;
+  }
+
+  verifyBtn.disabled = true;
+  showSpinner('Verifying administrator OTP...');
+
+  try {
+    const response = await fetch('/api/staff/verify-otp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ email, otp })
+    });
+
+    const res = await response.json();
+
+    if (!response.ok || !res.success) {
+      throw new Error(res.message || 'OTP verification failed.');
+    }
+
+    appState.token = res.sessionToken;
+
+    sessionStorage.setItem(
+      'ASHA_PORTAL_TOKEN',
+      res.sessionToken
+    );
+
+    appState.user = {
+      name: res.user.fullName,
+      email: res.user.email,
+      role: res.user.role.toUpperCase(),
+      districts: ['ALL']
+    };
+
+    appState.allowedDistricts = ['ALL'];
+    appState.districts = FALLBACK_DISTRICTS.slice();
+
+    closeLoginModal();
+    document.getElementById('loginOtp').value = '';
+
+    showToast('Administrator login successful.');
+
+  } catch (err) {
+    showLoginMessage(err.message, true);
+
+  } finally {
+    verifyBtn.disabled = false;
+    hideSpinner();
+  }
+}
 
       verifyBtn.disabled = true;
       showSpinner('Verifying email OTP...');
