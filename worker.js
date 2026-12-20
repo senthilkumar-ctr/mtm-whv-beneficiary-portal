@@ -1,7 +1,7 @@
 
 /* =========================================================
    MTM-WHV BENEFICIARY PORTAL
-   Cloudflare Worker + D1 + Google Drive OAuth
+   Cloudflare Worker + D1 + Google Drive + Gmail OTP
    ========================================================= */
 
 // ---------------------------------------------------------
@@ -29,7 +29,56 @@ function maskRationCard(value) {
 }
 
 // ---------------------------------------------------------
-// 2. FAMILY MEMBER HELPER
+// 2. BASE64 HELPERS
+// ---------------------------------------------------------
+
+function base64ToBytes(value) {
+  const binary = atob(value);
+
+  return Uint8Array.from(
+    binary,
+    character => character.charCodeAt(0)
+  );
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+
+  return btoa(binary);
+}
+
+function randomBase64Url(length = 32) {
+  const bytes = crypto.getRandomValues(
+    new Uint8Array(length)
+  );
+
+  return bytesToBase64(bytes)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+// ---------------------------------------------------------
+// 3. HASH HELPER
+// ---------------------------------------------------------
+
+async function sha256(value) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value)
+  );
+
+  return Array.from(new Uint8Array(digest))
+    .map(byte => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+// ---------------------------------------------------------
+// 4. FAMILY MEMBER HELPER
 // ---------------------------------------------------------
 
 async function saveFamilyMembers(env, applicationID, familyMembers) {
@@ -61,20 +110,7 @@ async function saveFamilyMembers(env, applicationID, familyMembers) {
 }
 
 // ---------------------------------------------------------
-// 3. BASE64 HELPER
-// ---------------------------------------------------------
-
-function base64ToBytes(value) {
-  const binary = atob(value);
-
-  return Uint8Array.from(
-    binary,
-    character => character.charCodeAt(0)
-  );
-}
-
-// ---------------------------------------------------------
-// 4. ENCRYPT GOOGLE REFRESH TOKEN
+// 5. GOOGLE TOKEN ENCRYPTION
 // ---------------------------------------------------------
 
 async function encryptToken(token, secret) {
@@ -112,18 +148,8 @@ async function encryptToken(token, secret) {
   combined.set(iv);
   combined.set(new Uint8Array(encrypted), iv.length);
 
-  let binary = "";
-
-  combined.forEach(byte => {
-    binary += String.fromCharCode(byte);
-  });
-
-  return btoa(binary);
+  return bytesToBase64(combined);
 }
-
-// ---------------------------------------------------------
-// 5. DECRYPT GOOGLE REFRESH TOKEN
-// ---------------------------------------------------------
 
 async function decryptToken(encryptedToken, secret) {
   const keyBytes = base64ToBytes(secret);
@@ -162,16 +188,29 @@ async function decryptToken(encryptedToken, secret) {
 }
 
 // ---------------------------------------------------------
-// 6. GET GOOGLE ACCESS TOKEN
+// 6. GOOGLE ACCESS TOKEN
 // ---------------------------------------------------------
 
 async function getGoogleAccessToken(env) {
-  if (
-    !env.GOOGLE_CLIENT_ID ||
-    !env.GOOGLE_CLIENT_SECRET ||
-    !env.GOOGLE_TOKEN_ENCRYPTION_KEY
-  ) {
-    throw new Error("Google configuration is incomplete.");
+  const missingSettings = [];
+
+  if (!env.GOOGLE_CLIENT_ID) {
+    missingSettings.push("GOOGLE_CLIENT_ID");
+  }
+
+  if (!env.GOOGLE_CLIENT_SECRET) {
+    missingSettings.push("GOOGLE_CLIENT_SECRET");
+  }
+
+  if (!env.GOOGLE_TOKEN_ENCRYPTION_KEY) {
+    missingSettings.push("GOOGLE_TOKEN_ENCRYPTION_KEY");
+  }
+
+  if (missingSettings.length > 0) {
+    throw new Error(
+      "Missing Worker settings: " +
+      missingSettings.join(", ")
+    );
   }
 
   const savedToken = await env.DB.prepare(`
@@ -182,7 +221,7 @@ async function getGoogleAccessToken(env) {
   `).first();
 
   if (!savedToken) {
-    throw new Error("Google Drive is not authorized.");
+    throw new Error("Google authorization is not available.");
   }
 
   const refreshToken = await decryptToken(
@@ -194,11 +233,9 @@ async function getGoogleAccessToken(env) {
     "https://oauth2.googleapis.com/token",
     {
       method: "POST",
-
       headers: {
         "Content-Type": "application/x-www-form-urlencoded"
       },
-
       body: new URLSearchParams({
         client_id: env.GOOGLE_CLIENT_ID,
         client_secret: env.GOOGLE_CLIENT_SECRET,
@@ -222,7 +259,82 @@ async function getGoogleAccessToken(env) {
 }
 
 // ---------------------------------------------------------
-// 7. WORKER ROUTES
+// 7. ENSURE STAFF AUTHENTICATION TABLES
+// ---------------------------------------------------------
+
+async function ensureStaffAuthTables(env) {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS StaffLoginOtps (
+      StaffID INTEGER PRIMARY KEY,
+      OtpHash TEXT NOT NULL,
+      ExpiresAt TEXT NOT NULL,
+      Attempts INTEGER NOT NULL DEFAULT 0,
+      LastSentAt TEXT NOT NULL
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS StaffSessions (
+      SessionID INTEGER PRIMARY KEY AUTOINCREMENT,
+      StaffID INTEGER NOT NULL,
+      SessionTokenHash TEXT NOT NULL UNIQUE,
+      ExpiresAt TEXT NOT NULL,
+      CreatedAt TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run();
+}
+
+// ---------------------------------------------------------
+// 8. SEND GMAIL MESSAGE
+// ---------------------------------------------------------
+
+async function sendGmailMessage(env, recipient, subject, body) {
+  const accessToken = await getGoogleAccessToken(env);
+
+  const message = [
+    `To: ${recipient}`,
+    `Subject: ${subject}`,
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=UTF-8",
+    "",
+    body
+  ].join("\r\n");
+
+  const messageBytes = new TextEncoder().encode(message);
+
+  const encodedMessage = bytesToBase64(messageBytes)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  const response = await fetch(
+    "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        raw: encodedMessage
+      })
+    }
+  );
+
+  if (!response.ok) {
+    const error = await response.json();
+
+    throw new Error(
+      error.error?.message ||
+      "Gmail could not send the message."
+    );
+  }
+
+  return true;
+}
+
+// ---------------------------------------------------------
+// 9. WORKER ROUTES
 // ---------------------------------------------------------
 
 export default {
@@ -238,7 +350,6 @@ export default {
     if (url.pathname === "/api/google/oauth/start") {
 
       try {
-
         if (
           !env.GOOGLE_CLIENT_ID ||
           !env.GOOGLE_REDIRECT_URI
@@ -274,11 +385,11 @@ export default {
           "code"
         );
 
-         googleURL.searchParams.set(
-  "scope",
-  "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/gmail.send"
-);
-         
+        googleURL.searchParams.set(
+          "scope",
+          "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/gmail.send"
+        );
+
         googleURL.searchParams.set(
           "access_type",
           "offline"
@@ -300,12 +411,10 @@ export default {
         );
 
       } catch (error) {
-
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
-
       }
     }
 
@@ -316,7 +425,6 @@ export default {
     if (url.pathname === "/api/google/oauth/callback") {
 
       try {
-
         if (
           !env.GOOGLE_CLIENT_ID ||
           !env.GOOGLE_CLIENT_SECRET ||
@@ -358,11 +466,9 @@ export default {
           "https://oauth2.googleapis.com/token",
           {
             method: "POST",
-
             headers: {
               "Content-Type": "application/x-www-form-urlencoded"
             },
-
             body: new URLSearchParams({
               code,
               client_id: env.GOOGLE_CLIENT_ID,
@@ -405,7 +511,7 @@ export default {
         `).bind(encryptedToken).run();
 
         return new Response(
-          "<h2>Google Drive authorization successful</h2>" +
+          "<h2>Google authorization successful</h2>" +
           "<p>Your authorization token has been stored securely.</p>" +
           "<p>You may close this page.</p>",
           {
@@ -417,7 +523,6 @@ export default {
         );
 
       } catch (error) {
-
         return Response.json({
           success: false,
           message: error.message
@@ -427,7 +532,6 @@ export default {
             "Cache-Control": "no-store"
           }
         });
-
       }
     }
 
@@ -438,7 +542,6 @@ export default {
     if (url.pathname === "/api/google/drive-test") {
 
       try {
-
         const accessToken = await getGoogleAccessToken(env);
 
         if (!env.GOOGLE_DRIVE_FOLDER_ID) {
@@ -467,7 +570,10 @@ export default {
           );
         }
 
-        if (folder.mimeType !== "application/vnd.google-apps.folder") {
+        if (
+          folder.mimeType !==
+          "application/vnd.google-apps.folder"
+        ) {
           throw new Error(
             "Configured Google Drive ID is not a folder."
           );
@@ -481,103 +587,338 @@ export default {
         });
 
       } catch (error) {
-
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
-
       }
     }
 
+    // -----------------------------------------------------
+    // STAFF SEND OTP
+    // -----------------------------------------------------
 
+    if (
+      url.pathname === "/api/staff/send-otp" &&
+      request.method === "POST"
+    ) {
 
-     if (
-  url.pathname === "/api/staff/send-otp" &&
-  request.method === "POST"
-) {
-  try {
-    const data = await request.json();
-    const email = String(data.email || "").trim().toLowerCase();
+      try {
+        await ensureStaffAuthTables(env);
 
-    if (!email) {
-      return Response.json({
-        success: false,
-        message: "Staff email is required."
-      }, { status: 400 });
-    }
+        const data = await request.json();
 
-    const staff = await env.DB.prepare(`
-      SELECT StaffID, FullName, Email, Role
-      FROM StaffUsers
-      WHERE LOWER(Email) = ?
-        AND IsActive = 1
-      LIMIT 1
-    `).bind(email).first();
+        const email = String(
+          data.email || ""
+        ).trim().toLowerCase();
 
-    if (!staff) {
-      return Response.json({
-        success: false,
-        message: "Active staff account not found."
-      }, { status: 404 });
-    }
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          return Response.json({
+            success: false,
+            message: "Enter a valid staff email address."
+          }, { status: 400 });
+        }
 
-    const otp = String(
-      crypto.getRandomValues(new Uint32Array(1))[0] % 1000000
-    ).padStart(6, "0");
+        const staff = await env.DB.prepare(`
+          SELECT StaffID, FullName, Email, Role
+          FROM StaffUsers
+          WHERE LOWER(Email) = ?
+            AND IsActive = 1
+          LIMIT 1
+        `).bind(email).first();
 
-    const gmailToken = await getGoogleAccessToken(env);
+        if (!staff) {
+          return Response.json({
+            success: false,
+            message: "Active staff account not found."
+          }, { status: 404 });
+        }
 
-    const message = [
-      `To: ${staff.Email}`,
-      "Subject: MTM-WHV Staff Login OTP",
-      "MIME-Version: 1.0",
-      "Content-Type: text/plain; charset=UTF-8",
-      "",
-      `Dear ${staff.FullName},`,
-      "",
-      `Your MTM-WHV Staff Login OTP is: ${otp}`,
-      "",
-      "This OTP is valid for 5 minutes.",
-      "Do not share this OTP with anyone."
-    ].join("\r\n");
+        const previousOtp = await env.DB.prepare(`
+          SELECT LastSentAt
+          FROM StaffLoginOtps
+          WHERE StaffID = ?
+        `).bind(staff.StaffID).first();
 
-    const encodedMessage = btoa(
-      String.fromCharCode(
-        ...new TextEncoder().encode(message)
-      )
-    ).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        if (previousOtp) {
+          const lastSent = new Date(
+            previousOtp.LastSentAt
+          ).getTime();
 
-    const gmailResponse = await fetch(
-      "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${gmailToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          raw: encodedMessage
-        })
+          if (
+            Number.isFinite(lastSent) &&
+            Date.now() - lastSent < 60000
+          ) {
+            return Response.json({
+              success: false,
+              message: "Please wait one minute before requesting another OTP."
+            }, { status: 429 });
+          }
+        }
+
+        const randomValue = crypto.getRandomValues(
+          new Uint32Array(1)
+        )[0];
+
+        const otp = String(
+          randomValue % 1000000
+        ).padStart(6, "0");
+
+        const otpHash = await sha256(
+          staff.StaffID + ":" + otp
+        );
+
+        const expiresAt = new Date(
+          Date.now() + 5 * 60 * 1000
+        ).toISOString();
+
+        const now = new Date().toISOString();
+
+        await env.DB.prepare(`
+          INSERT INTO StaffLoginOtps
+          (
+            StaffID,
+            OtpHash,
+            ExpiresAt,
+            Attempts,
+            LastSentAt
+          )
+          VALUES (?, ?, ?, 0, ?)
+          ON CONFLICT(StaffID)
+          DO UPDATE SET
+            OtpHash = excluded.OtpHash,
+            ExpiresAt = excluded.ExpiresAt,
+            Attempts = 0,
+            LastSentAt = excluded.LastSentAt
+        `).bind(
+          staff.StaffID,
+          otpHash,
+          expiresAt,
+          now
+        ).run();
+
+        await sendGmailMessage(
+          env,
+          staff.Email,
+          "MTM-WHV Staff Login OTP",
+          [
+            `Dear ${staff.FullName},`,
+            "",
+            `Your MTM-WHV Staff Login OTP is: ${otp}`,
+            "",
+            "This OTP is valid for 5 minutes.",
+            "Do not share this OTP with anyone.",
+            "",
+            "MTM-WHV Beneficiary Portal"
+          ].join("\n")
+        );
+
+        return Response.json({
+          success: true,
+          message: "OTP email sent successfully. Please check your inbox and spam folder."
+        });
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, { status: 500 });
       }
-    );
-
-    if (!gmailResponse.ok) {
-      throw new Error("Gmail could not send the OTP.");
     }
 
-    return Response.json({
-      success: true,
-      message: "OTP email sent successfully."
-    });
+    // -----------------------------------------------------
+    // STAFF VERIFY OTP
+    // -----------------------------------------------------
 
-  } catch (error) {
-    return Response.json({
-      success: false,
-      message: error.message
-    }, { status: 500 });
-  }
-}
+    if (
+      url.pathname === "/api/staff/verify-otp" &&
+      request.method === "POST"
+    ) {
+
+      try {
+        await ensureStaffAuthTables(env);
+
+        const data = await request.json();
+
+        const email = String(
+          data.email || ""
+        ).trim().toLowerCase();
+
+        const otp = String(
+          data.otp || ""
+        ).trim();
+
+        if (!email || !/^\d{6}$/.test(otp)) {
+          return Response.json({
+            success: false,
+            message: "Enter your registered email and six-digit OTP."
+          }, { status: 400 });
+        }
+
+        const staff = await env.DB.prepare(`
+          SELECT StaffID, FullName, Email, Role
+          FROM StaffUsers
+          WHERE LOWER(Email) = ?
+            AND IsActive = 1
+          LIMIT 1
+        `).bind(email).first();
+
+        if (!staff) {
+          return Response.json({
+            success: false,
+            message: "Invalid login details."
+          }, { status: 401 });
+        }
+
+        const savedOtp = await env.DB.prepare(`
+          SELECT OtpHash, ExpiresAt, Attempts
+          FROM StaffLoginOtps
+          WHERE StaffID = ?
+        `).bind(staff.StaffID).first();
+
+        if (!savedOtp) {
+          return Response.json({
+            success: false,
+            message: "OTP not found. Please request a new OTP."
+          }, { status: 400 });
+        }
+
+        if (new Date(savedOtp.ExpiresAt).getTime() < Date.now()) {
+          await env.DB.prepare(`
+            DELETE FROM StaffLoginOtps
+            WHERE StaffID = ?
+          `).bind(staff.StaffID).run();
+
+          return Response.json({
+            success: false,
+            message: "OTP expired. Please request a new OTP."
+          }, { status: 400 });
+        }
+
+        if (savedOtp.Attempts >= 5) {
+          await env.DB.prepare(`
+            DELETE FROM StaffLoginOtps
+            WHERE StaffID = ?
+          `).bind(staff.StaffID).run();
+
+          return Response.json({
+            success: false,
+            message: "Too many incorrect attempts. Request a new OTP."
+          }, { status: 429 });
+        }
+
+        const suppliedHash = await sha256(
+          staff.StaffID + ":" + otp
+        );
+
+        if (suppliedHash !== savedOtp.OtpHash) {
+          await env.DB.prepare(`
+            UPDATE StaffLoginOtps
+            SET Attempts = Attempts + 1
+            WHERE StaffID = ?
+          `).bind(staff.StaffID).run();
+
+          return Response.json({
+            success: false,
+            message: "Incorrect OTP."
+          }, { status: 401 });
+        }
+
+        await env.DB.prepare(`
+          DELETE FROM StaffLoginOtps
+          WHERE StaffID = ?
+        `).bind(staff.StaffID).run();
+
+        const sessionToken = randomBase64Url(32);
+
+        const sessionTokenHash = await sha256(
+          sessionToken
+        );
+
+        const sessionExpiry = new Date(
+          Date.now() + 6 * 60 * 60 * 1000
+        ).toISOString();
+
+        await env.DB.prepare(`
+          INSERT INTO StaffSessions
+          (
+            StaffID,
+            SessionTokenHash,
+            ExpiresAt
+          )
+          VALUES (?, ?, ?)
+        `).bind(
+          staff.StaffID,
+          sessionTokenHash,
+          sessionExpiry
+        ).run();
+
+        return Response.json({
+          success: true,
+          message: "Staff login successful.",
+          sessionToken,
+          expiresAt: sessionExpiry,
+          user: {
+            staffID: staff.StaffID,
+            fullName: staff.FullName,
+            email: staff.Email,
+            role: staff.Role
+          }
+        });
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, { status: 500 });
+      }
+    }
+
+    // -----------------------------------------------------
+    // STAFF LOGOUT
+    // -----------------------------------------------------
+
+    if (
+      url.pathname === "/api/staff/logout" &&
+      request.method === "POST"
+    ) {
+
+      try {
+        const authorization = request.headers.get(
+          "Authorization"
+        ) || "";
+
+        const sessionToken = authorization.startsWith("Bearer ")
+          ? authorization.slice(7).trim()
+          : "";
+
+        if (!sessionToken) {
+          return Response.json({
+            success: false,
+            message: "Session token is required."
+          }, { status: 401 });
+        }
+
+        const tokenHash = await sha256(sessionToken);
+
+        await env.DB.prepare(`
+          DELETE FROM StaffSessions
+          WHERE SessionTokenHash = ?
+        `).bind(tokenHash).run();
+
+        return Response.json({
+          success: true,
+          message: "Logged out successfully."
+        });
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, { status: 500 });
+      }
+    }
+
     // -----------------------------------------------------
     // API HEALTH CHECK
     // -----------------------------------------------------
@@ -589,7 +930,6 @@ export default {
         message: "MTM-WHV API is running",
         timestamp: new Date().toISOString()
       });
-
     }
 
     // -----------------------------------------------------
@@ -599,7 +939,6 @@ export default {
     if (url.pathname === "/api/db-test") {
 
       try {
-
         const result = await env.DB.prepare(`
           SELECT name
           FROM sqlite_master
@@ -614,12 +953,10 @@ export default {
         });
 
       } catch (error) {
-
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
-
       }
     }
 
@@ -630,9 +967,10 @@ export default {
     if (url.pathname === "/api/db-schema") {
 
       try {
-
         const tables = [
           "StaffUsers",
+          "StaffLoginOtps",
+          "StaffSessions",
           "BeneficiaryApplications",
           "ApplicationDocuments",
           "ApplicationStatusHistory",
@@ -644,13 +982,11 @@ export default {
         const schema = {};
 
         for (const table of tables) {
-
           const result = await env.DB.prepare(
             `PRAGMA table_info("${table}")`
           ).all();
 
           schema[table] = result.results;
-
         }
 
         return Response.json({
@@ -659,12 +995,10 @@ export default {
         });
 
       } catch (error) {
-
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
-
       }
     }
 
@@ -678,7 +1012,6 @@ export default {
     ) {
 
       try {
-
         const data = await request.json();
 
         const fullName = String(
@@ -766,12 +1099,10 @@ export default {
         }, { status: 201 });
 
       } catch (error) {
-
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
-
       }
     }
 
@@ -785,7 +1116,6 @@ export default {
     ) {
 
       try {
-
         const applicationNumber =
           url.searchParams.get("applicationNumber");
 
@@ -821,12 +1151,10 @@ export default {
         });
 
       } catch (error) {
-
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
-
       }
     }
 
@@ -839,61 +1167,74 @@ export default {
   }
 };
 
+// ---------------------------------------------------------
+// 10. GOOGLE DRIVE FILE UPLOAD HELPER
+// ---------------------------------------------------------
 
 async function uploadToGoogleDrive(env, file) {
-    const accessToken = await getGoogleAccessToken(env);
 
-    const metadata = {
-        name: file.name,
-        parents: [env.GOOGLE_DRIVE_FOLDER_ID]
-    };
+  const accessToken = await getGoogleAccessToken(env);
 
-    const boundary = "mtmwhvboundary";
+  if (!env.GOOGLE_DRIVE_FOLDER_ID) {
+    throw new Error("Google Drive folder ID is missing.");
+  }
 
-    const fileBytes = Uint8Array.from(
-        atob(file.base64),
-        c => c.charCodeAt(0)
-    );
+  const metadata = {
+    name: file.name,
+    parents: [env.GOOGLE_DRIVE_FOLDER_ID]
+  };
 
-    const encoder = new TextEncoder();
+  const boundary = "mtmwhvboundary";
 
-    const header =
-        `--${boundary}\r\n` +
-        `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-        JSON.stringify(metadata) +
-        `\r\n--${boundary}\r\n` +
-        `Content-Type: ${file.type || "application/octet-stream"}\r\n\r\n`;
+  const fileBytes = base64ToBytes(file.base64);
 
-    const footer = `\r\n--${boundary}--`;
+  const encoder = new TextEncoder();
 
-    const headerBytes = encoder.encode(header);
-    const footerBytes = encoder.encode(footer);
+  const header =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    JSON.stringify(metadata) +
+    `\r\n--${boundary}\r\n` +
+    `Content-Type: ${file.type || "application/octet-stream"}\r\n\r\n`;
 
-    const body = new Uint8Array(
-        headerBytes.length + fileBytes.length + footerBytes.length
-    );
+  const footer = `\r\n--${boundary}--`;
 
-    body.set(headerBytes, 0);
-    body.set(fileBytes, headerBytes.length);
-    body.set(footerBytes, headerBytes.length + fileBytes.length);
+  const headerBytes = encoder.encode(header);
+  const footerBytes = encoder.encode(footer);
 
-    const response = await fetch(
-        "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType",
-        {
-            method: "POST",
-            headers: {
-                Authorization: `Bearer ${accessToken}`,
-                "Content-Type": `multipart/related; boundary=${boundary}`
-            },
-            body
-        }
-    );
+  const body = new Uint8Array(
+    headerBytes.length +
+    fileBytes.length +
+    footerBytes.length
+  );
 
-    const result = await response.json();
+  body.set(headerBytes, 0);
+  body.set(fileBytes, headerBytes.length);
+  body.set(
+    footerBytes,
+    headerBytes.length + fileBytes.length
+  );
 
-    if (!response.ok) {
-        throw new Error(result.error?.message || "Google Drive upload failed");
+  const response = await fetch(
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": `multipart/related; boundary=${boundary}`
+      },
+      body
     }
+  );
 
-    return result;
+  const result = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      result.error?.message ||
+      "Google Drive upload failed."
+    );
+  }
+
+  return result;
 }
