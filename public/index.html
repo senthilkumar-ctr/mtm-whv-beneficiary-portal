@@ -1347,6 +1347,7 @@
     const WORKER_CATEGORIES = ['ASHA','AWW','AWH','WHV','OTHER'];
     const MAX_FILE_BYTES = 10 * 1024 * 1024;
     const IS_GAS = typeof google !== 'undefined' && google.script && google.script.run;
+    const IS_REMOTE = location.protocol === 'http:' || location.protocol === 'https:';
 
     let sessionHeartbeatTimer = null;
 
@@ -1367,15 +1368,69 @@
     // =========================================================================
     // 2. GOOGLE.SCRIPT.RUN WRAPPER WITH BROWSER PREVIEW FALLBACK
     // =========================================================================
+    // Calls that have been moved to the Cloudflare Worker. Everything not
+    // listed here still needs its Worker route (see callApi).
+    const API_ROUTES = {
+      verifyStaffLoginOtp: {
+        path: '/api/staff/verify-otp',
+        body: (email, otp) => ({ email, otp }),
+        map: d => ({
+          ok: true,
+          message: d.message,
+          token: d.sessionToken,
+          user: {
+            name: d.user.fullName,
+            email: d.user.email,
+            role: d.user.role,
+            districts: [],
+            mustChangePassword: false
+          }
+        })
+      },
+      getAppData:       { path: '/api/staff/app-data',   auth: true },
+      keepSessionAlive: { path: '/api/staff/keep-alive', auth: true },
+      logout:           { path: '/api/staff/logout',     auth: true }
+    };
+
+    async function callApi(fnName, args) {
+      const route = API_ROUTES[fnName];
+      if (!route) {
+        throw new Error('"' + fnName + '" has not been moved to the Cloudflare API yet.');
+      }
+
+      const headers = { 'Content-Type': 'application/json' };
+      if (route.auth && args[0]) headers.Authorization = 'Bearer ' + args[0];
+
+      let response;
+      try {
+        response = await fetch(route.path, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(route.body ? route.body(...args) : {})
+        });
+      } catch (e) {
+        throw new Error('Network error. Please check your connection and try again.');
+      }
+
+      let data = null;
+      try { data = await response.json(); } catch (e) { /* non-JSON reply */ }
+
+      if (!response.ok || !data || data.success === false || data.ok === false) {
+        throw new Error((data && data.message) || ('Request failed (' + response.status + ').'));
+      }
+      return route.map ? route.map(data) : data;
+    }
+
     function callServer(fnName, ...args) {
+      // Hosted on Cloudflare (http/https, not inside Apps Script): use the Worker API.
+      if (IS_REMOTE && !IS_GAS) return callApi(fnName, args);
+
       return new Promise((resolve, reject) => {
         if (IS_GAS) {
           const runner = google.script.run
             .withSuccessHandler(res => resolve(res))
             .withFailureHandler(err => reject(new Error(err && err.message ? err.message : String(err))));
 
-          // Use explicit Apps Script calls for the email-OTP login endpoints.
-          // This avoids computed-property invocation on the google.script.run proxy.
           if (fnName === 'sendStaffLoginOtp') {
             runner.sendStaffLoginOtp(args[0]);
           } else if (fnName === 'verifyStaffLoginOtp') {
@@ -1389,7 +1444,7 @@
             serverMethod.apply(runner, args);
           }
         } else {
-          // Graceful local browser simulation when previewed outside Google Apps Script
+          // Local file preview only (file://): simulated data
           setTimeout(() => {
             try {
               resolve(mockServerHandler(fnName, ...args));
@@ -2544,7 +2599,7 @@ async function handleSendLoginOtp(isResend = false) {
     }
     function startSessionHeartbeat() {
       if (sessionHeartbeatTimer) clearInterval(sessionHeartbeatTimer);
-      if (!IS_GAS || !appState.token) return;
+      if (!(IS_GAS || IS_REMOTE) || !appState.token) return;
 
       // Refresh the six-hour sliding session every 10 minutes.
       sessionHeartbeatTimer = setInterval(async () => {
