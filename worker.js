@@ -337,6 +337,125 @@ async function sendGmailMessage(env, recipient, subject, body) {
 // 9. WORKER ROUTES
 // ---------------------------------------------------------
 
+// ---------------------------------------------------------
+// 9. STAFF SESSION HELPERS
+// ---------------------------------------------------------
+
+const SESSION_HOURS = 6;
+
+function getBearerToken(request) {
+  const authorization = request.headers.get("Authorization") || "";
+
+  return authorization.startsWith("Bearer ")
+    ? authorization.slice(7).trim()
+    : "";
+}
+
+// Returns the active StaffUsers row for a valid session, or null.
+// With { extend: true } the session slides forward by SESSION_HOURS.
+async function getStaffFromSession(request, env, options = {}) {
+  const sessionToken = getBearerToken(request);
+
+  if (!sessionToken) {
+    return null;
+  }
+
+  await ensureStaffAuthTables(env);
+
+  const tokenHash = await sha256(sessionToken);
+
+  const row = await env.DB.prepare(`
+    SELECT
+      u.*,
+      s.SessionID AS SessionID,
+      s.ExpiresAt AS SessionExpiresAt
+    FROM StaffSessions s
+    JOIN StaffUsers u ON u.StaffID = s.StaffID
+    WHERE s.SessionTokenHash = ?
+      AND u.IsActive = 1
+    LIMIT 1
+  `).bind(tokenHash).first();
+
+  if (!row) {
+    return null;
+  }
+
+  if (new Date(row.SessionExpiresAt).getTime() < Date.now()) {
+    await env.DB.prepare(`
+      DELETE FROM StaffSessions
+      WHERE SessionID = ?
+    `).bind(row.SessionID).run();
+
+    return null;
+  }
+
+  if (options.extend) {
+    await env.DB.prepare(`
+      UPDATE StaffSessions
+      SET ExpiresAt = ?
+      WHERE SessionID = ?
+    `).bind(
+      new Date(Date.now() + SESSION_HOURS * 60 * 60 * 1000).toISOString(),
+      row.SessionID
+    ).run();
+  }
+
+  return row;
+}
+
+function sessionExpiredResponse() {
+  return Response.json({
+    success: false,
+    ok: false,
+    message: "Session expired. Please sign in again."
+  }, { status: 401 });
+}
+
+function splitList(value) {
+  if (Array.isArray(value)) {
+    return value.map(item => String(item).trim()).filter(Boolean);
+  }
+
+  const text = String(value || "").trim();
+
+  if (!text) {
+    return [];
+  }
+
+  if (text.startsWith("[")) {
+    try {
+      return splitList(JSON.parse(text));
+    } catch (error) {
+      // fall through to delimiter split
+    }
+  }
+
+  return text.split(/[;,|]/).map(item => item.trim()).filter(Boolean);
+}
+
+function pickField(row, names) {
+  for (const name of names) {
+    if (row[name] !== undefined && row[name] !== null && String(row[name]).trim() !== "") {
+      return String(row[name]).trim();
+    }
+  }
+
+  return "";
+}
+
+// Reads a lookup table. A missing table returns [] instead of failing login.
+async function readTableSafely(env, tableName) {
+  try {
+    const result = await env.DB.prepare(
+      `SELECT * FROM ${tableName}`
+    ).all();
+
+    return result.results || [];
+  } catch (error) {
+    return [];
+  }
+}
+
 export default {
 
   async fetch(request, env) {
@@ -914,6 +1033,142 @@ export default {
       } catch (error) {
         return Response.json({
           success: false,
+          message: error.message
+        }, { status: 500 });
+      }
+    }
+
+    // -----------------------------------------------------
+    // STAFF APP DATA (replaces getAppData)
+    // -----------------------------------------------------
+
+    if (
+      url.pathname === "/api/staff/app-data" &&
+      (request.method === "POST" || request.method === "GET")
+    ) {
+
+      try {
+        const staff = await getStaffFromSession(
+          request,
+          env,
+          { extend: true }
+        );
+
+        if (!staff) {
+          return sessionExpiredResponse();
+        }
+
+        const role = String(staff.Role || "").toUpperCase();
+
+        let userDistricts = splitList(
+          staff.Districts ?? staff.AllowedDistricts ?? staff.DistrictName
+        );
+
+        if (!userDistricts.length && role === "ADMIN") {
+          userDistricts = ["ALL"];
+        }
+
+        const hasAllDistricts = userDistricts.some(
+          district => district.toUpperCase() === "ALL"
+        );
+
+        const districtRows = await readTableSafely(env, "Districts");
+
+        const allDistricts = districtRows
+          .map(row => pickField(row, ["DistrictName", "District Name", "Name"]))
+          .filter(Boolean)
+          .sort((a, b) => a.localeCompare(b));
+
+        const allowedDistricts = hasAllDistricts
+          ? allDistricts
+          : userDistricts;
+
+        const allowedLookup = new Set(
+          allowedDistricts.map(district => district.toUpperCase())
+        );
+
+        const locationRows = await readTableSafely(env, "LocationMaster");
+
+        const locationMaster = locationRows
+          .map((row, index) => ({
+            "S.No": String(index + 1),
+            "District Name": pickField(row, ["DistrictName", "District Name"]),
+            "geography": pickField(row, ["Geography", "geography"]),
+            "HUD Name": pickField(row, ["HUDName", "HUD Name"]),
+            "Block Name": pickField(row, ["BlockName", "Block Name"]),
+            "PHC Name": pickField(row, ["PHCName", "PHC Name"]),
+            "HSC Name": pickField(row, ["HSCName", "HSC Name"]),
+            "NIN No": pickField(row, ["NINNumber", "NINNo", "NIN No"]),
+            "HMIS Code": pickField(row, ["HMISCode", "HMIS Code"])
+          }))
+          .filter(row =>
+            hasAllDistricts ||
+            allowedLookup.has(row["District Name"].toUpperCase())
+          );
+
+        const payload = {
+          success: true,
+          ok: true,
+          user: {
+            name: staff.FullName,
+            email: staff.Email,
+            role: staff.Role,
+            districts: userDistricts,
+            mustChangePassword: false
+          },
+          locationMaster,
+          stats: {}
+        };
+
+        // Omitted when empty so the page keeps its built-in district list.
+        if (allowedDistricts.length) {
+          payload.districts = allowedDistricts;
+        }
+
+        if (allDistricts.length) {
+          payload.allDistricts = allDistricts;
+        }
+
+        return Response.json(payload);
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          ok: false,
+          message: error.message
+        }, { status: 500 });
+      }
+    }
+
+    // -----------------------------------------------------
+    // STAFF SESSION KEEP-ALIVE (replaces keepSessionAlive)
+    // -----------------------------------------------------
+
+    if (
+      url.pathname === "/api/staff/keep-alive" &&
+      request.method === "POST"
+    ) {
+
+      try {
+        const staff = await getStaffFromSession(
+          request,
+          env,
+          { extend: true }
+        );
+
+        if (!staff) {
+          return sessionExpiredResponse();
+        }
+
+        return Response.json({
+          success: true,
+          ok: true
+        });
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          ok: false,
           message: error.message
         }, { status: 500 });
       }
