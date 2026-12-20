@@ -1,3 +1,4 @@
+
 function maskAadhaar(value) {
   const digits = String(value || "").replace(/\D/g, "");
 
@@ -7,6 +8,7 @@ function maskAadhaar(value) {
 
   return "XXXX XXXX " + digits.slice(-4);
 }
+
 function maskRationCard(value) {
   const card = String(value || "").trim().toUpperCase();
 
@@ -16,6 +18,7 @@ function maskRationCard(value) {
 
   return "XXXX XXXX " + card.slice(-4);
 }
+
 async function saveFamilyMembers(env, applicationID, familyMembers) {
   if (!Array.isArray(familyMembers)) {
     throw new Error("Invalid family members data");
@@ -43,43 +46,191 @@ async function saveFamilyMembers(env, applicationID, familyMembers) {
     ).run();
   }
 }
+
+// Convert Base64 key to bytes
+function base64ToBytes(value) {
+  const binary = atob(value);
+  return Uint8Array.from(binary, c => c.charCodeAt(0));
+}
+
+// Encrypt Google refresh token using AES-GCM
+async function encryptToken(token, secret) {
+  const keyBytes = base64ToBytes(secret);
+
+  if (keyBytes.length !== 32) {
+    throw new Error("Encryption key must be 32 bytes.");
+  }
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    "AES-GCM",
+    false,
+    ["encrypt"]
+  );
+
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+
+  const encrypted = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(token)
+  );
+
+  const combined = new Uint8Array(iv.length + encrypted.byteLength);
+  combined.set(iv);
+  combined.set(new Uint8Array(encrypted), iv.length);
+
+  let binary = "";
+  combined.forEach(byte => binary += String.fromCharCode(byte));
+
+  return btoa(binary);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    // Google OAuth authorization start
+    if (url.pathname === "/api/google/oauth/start") {
+      try {
+        if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_REDIRECT_URI) {
+          return Response.json({
+            success: false,
+            message: "Google OAuth settings are missing in Worker."
+          }, { status: 500 });
+        }
 
-// Google OAuth authorization start
-if (url.pathname === "/api/google/oauth/start") {
-  try {
-    const state = crypto.randomUUID();
+        const state = crypto.randomUUID();
 
-    await env.DB.prepare(`
-      INSERT INTO GoogleOAuthStates (State)
-      VALUES (?)
-    `).bind(state).run();
+        await env.DB.prepare(`
+          INSERT INTO GoogleOAuthStates (State)
+          VALUES (?)
+        `).bind(state).run();
 
-    const googleURL = new URL(
-      "https://accounts.google.com/o/oauth2/v2/auth"
-    );
+        const googleURL = new URL(
+          "https://accounts.google.com/o/oauth2/v2/auth"
+        );
 
-    googleURL.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);
-    googleURL.searchParams.set("redirect_uri", env.GOOGLE_REDIRECT_URI);
-    googleURL.searchParams.set("response_type", "code");
-    googleURL.searchParams.set("scope", "https://www.googleapis.com/auth/drive");
-    googleURL.searchParams.set("access_type", "offline");
-    googleURL.searchParams.set("prompt", "consent");
-    googleURL.searchParams.set("state", state);
+        googleURL.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);
+        googleURL.searchParams.set("redirect_uri", env.GOOGLE_REDIRECT_URI);
+        googleURL.searchParams.set("response_type", "code");
+        googleURL.searchParams.set("scope", "https://www.googleapis.com/auth/drive");
+        googleURL.searchParams.set("access_type", "offline");
+        googleURL.searchParams.set("prompt", "consent");
+        googleURL.searchParams.set("state", state);
 
-    return Response.redirect(googleURL.toString(), 302);
+        return Response.redirect(googleURL.toString(), 302);
 
-  } catch (error) {
-    return Response.json({
-      success: false,
-      message: error.message
-    }, { status: 500 });
-  }
-}
-    
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, { status: 500 });
+      }
+    }
+
+    // Google OAuth callback
+    if (url.pathname === "/api/google/oauth/callback") {
+      try {
+        if (
+          !env.GOOGLE_CLIENT_ID ||
+          !env.GOOGLE_CLIENT_SECRET ||
+          !env.GOOGLE_REDIRECT_URI ||
+          !env.GOOGLE_TOKEN_ENCRYPTION_KEY
+        ) {
+          throw new Error("Google OAuth configuration is incomplete.");
+        }
+
+        const code = url.searchParams.get("code");
+        const state = url.searchParams.get("state");
+
+        if (!code || !state) {
+          throw new Error("Authorization code or state is missing.");
+        }
+
+        const savedState = await env.DB.prepare(`
+          SELECT State FROM GoogleOAuthStates WHERE State = ?
+        `).bind(state).first();
+
+        if (!savedState) {
+          throw new Error("Invalid or expired authorization state.");
+        }
+
+        await env.DB.prepare(`
+          DELETE FROM GoogleOAuthStates WHERE State = ?
+        `).bind(state).run();
+
+        const tokenResponse = await fetch(
+          "https://oauth2.googleapis.com/token",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded"
+            },
+            body: new URLSearchParams({
+              code,
+              client_id: env.GOOGLE_CLIENT_ID,
+              client_secret: env.GOOGLE_CLIENT_SECRET,
+              redirect_uri: env.GOOGLE_REDIRECT_URI,
+              grant_type: "authorization_code"
+            })
+          }
+        );
+
+        const tokens = await tokenResponse.json();
+
+        if (!tokenResponse.ok) {
+          throw new Error(
+            tokens.error_description ||
+            tokens.error ||
+            "Google token exchange failed."
+          );
+        }
+
+        if (!tokens.refresh_token) {
+          throw new Error(
+            "Google did not return a refresh token. Please authorize again."
+          );
+        }
+
+        const encryptedToken = await encryptToken(
+          tokens.refresh_token,
+          env.GOOGLE_TOKEN_ENCRYPTION_KEY
+        );
+
+        await env.DB.prepare(`
+          DELETE FROM GoogleOAuthTokens
+        `).run();
+
+        await env.DB.prepare(`
+          INSERT INTO GoogleOAuthTokens (RefreshTokenEncrypted)
+          VALUES (?)
+        `).bind(encryptedToken).run();
+
+        return new Response(
+          "<h2>Google Drive authorization successful</h2><p>Your authorization token has been stored securely.</p><p>You may close this page.</p>",
+          {
+            headers: {
+              "Content-Type": "text/html; charset=UTF-8",
+              "Cache-Control": "no-store"
+            }
+          }
+        );
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, {
+          status: 400,
+          headers: {
+            "Cache-Control": "no-store"
+          }
+        });
+      }
+    }
+
     // API health check
     if (url.pathname === "/api/health") {
       return Response.json({
@@ -100,6 +251,7 @@ if (url.pathname === "/api/google/oauth/start") {
           message: "D1 database connected successfully",
           tables: result.results
         });
+
       } catch (error) {
         return Response.json({
           success: false,
@@ -115,7 +267,10 @@ if (url.pathname === "/api/google/oauth/start") {
           "StaffUsers",
           "BeneficiaryApplications",
           "ApplicationDocuments",
-          "ApplicationStatusHistory"
+          "ApplicationStatusHistory",
+          "FamilyMembers",
+          "GoogleOAuthStates",
+          "GoogleOAuthTokens"
         ];
 
         const schema = {};
@@ -132,6 +287,7 @@ if (url.pathname === "/api/google/oauth/start") {
           success: true,
           schema
         });
+
       } catch (error) {
         return Response.json({
           success: false,
@@ -140,70 +296,6 @@ if (url.pathname === "/api/google/oauth/start") {
       }
     }
 
-    // Google OAuth callback
-if (url.pathname === "/api/google/oauth/callback") {
-  try {
-    const code = url.searchParams.get("code");
-    const state = url.searchParams.get("state");
-
-    if (!code || !state) {
-      throw new Error("Authorization code or state is missing.");
-    }
-
-    const savedState = await env.DB.prepare(`
-      SELECT State FROM GoogleOAuthStates WHERE State = ?
-    `).bind(state).first();
-
-    if (!savedState) {
-      throw new Error("Invalid or expired authorization state.");
-    }
-
-    await env.DB.prepare(`
-      DELETE FROM GoogleOAuthStates WHERE State = ?
-    `).bind(state).run();
-
-    const tokenResponse = await fetch(
-      "https://oauth2.googleapis.com/token",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded"
-        },
-        body: new URLSearchParams({
-          code,
-          client_id: env.GOOGLE_CLIENT_ID,
-          client_secret: env.GOOGLE_CLIENT_SECRET,
-          redirect_uri: env.GOOGLE_REDIRECT_URI,
-          grant_type: "authorization_code"
-        })
-      }
-    );
-
-    const tokens = await tokenResponse.json();
-
-    if (!tokenResponse.ok) {
-      throw new Error(
-        tokens.error_description || tokens.error || "Google token exchange failed."
-      );
-    }
-
-    if (!tokens.refresh_token) {
-      throw new Error("Google did not return a refresh token. Please authorize again.");
-    }
-
-    return Response.json({
-      success: true,
-      message: "Google authorization successful. Save the refresh token as a Cloudflare secret.",
-      refresh_token: tokens.refresh_token
-    });
-
-  } catch (error) {
-    return Response.json({
-      success: false,
-      message: error.message
-    }, { status: 400 });
-  }
-}
     // Beneficiary registration API
     if (url.pathname === "/api/register" && request.method === "POST") {
       try {
@@ -230,7 +322,15 @@ if (url.pathname === "/api/google/oauth/callback") {
 
         const result = await env.DB.prepare(`
           INSERT INTO BeneficiaryApplications
-          (ApplicationNumber, FullName, AadhaarMasked, Mobile, District, Scheme, Status)
+          (
+            ApplicationNumber,
+            FullName,
+            AadhaarMasked,
+            Mobile,
+            District,
+            Scheme,
+            Status
+          )
           VALUES (?, ?, ?, ?, ?, ?, 'SUBMITTED')
         `).bind(
           applicationNumber,
@@ -245,7 +345,13 @@ if (url.pathname === "/api/google/oauth/callback") {
 
         await env.DB.prepare(`
           INSERT INTO ApplicationStatusHistory
-          (ApplicationID, OldStatus, NewStatus, ChangedBy, Remarks)
+          (
+            ApplicationID,
+            OldStatus,
+            NewStatus,
+            ChangedBy,
+            Remarks
+          )
           VALUES (?, NULL, 'SUBMITTED', 'PUBLIC', 'Application submitted')
         `).bind(applicationID).run();
 
@@ -265,55 +371,53 @@ if (url.pathname === "/api/google/oauth/callback") {
       }
     }
 
-
     // Application tracking API
-if (url.pathname === "/api/track" && request.method === "GET") {
-  try {
-    const applicationNumber =
-      url.searchParams.get("applicationNumber");
+    if (url.pathname === "/api/track" && request.method === "GET") {
+      try {
+        const applicationNumber =
+          url.searchParams.get("applicationNumber");
 
-    if (!applicationNumber) {
-      return Response.json({
-        success: false,
-        message: "Application number is required"
-      }, { status: 400 });
+        if (!applicationNumber) {
+          return Response.json({
+            success: false,
+            message: "Application number is required"
+          }, { status: 400 });
+        }
+
+        const result = await env.DB.prepare(`
+          SELECT
+            ApplicationNumber,
+            FullName,
+            District,
+            Scheme,
+            Status,
+            CreatedAt
+          FROM BeneficiaryApplications
+          WHERE ApplicationNumber = ?
+        `).bind(applicationNumber.trim()).first();
+
+        if (!result) {
+          
+          return Response.json({
+            success: false,
+            message: "Application not found"
+          }, { status: 404 });
+        }
+
+        return Response.json({
+          success: true,
+          application: result
+        });
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, { status: 500 });
+      }
     }
 
-    const result = await env.DB.prepare(`
-      SELECT
-        ApplicationNumber,
-        FullName,
-        District,
-        Scheme,
-        Status,
-        CreatedAt
-      FROM BeneficiaryApplications
-      WHERE ApplicationNumber = ?
-    `).bind(applicationNumber.trim()).first();
-
-    if (!result) {
-      return Response.json({
-        success: false,
-        message: "Application not found"
-      }, { status: 404 });
-    }
-
-    return Response.json({
-      success: true,
-      application: result
-    });
-
-  } catch (error) {
-    return Response.json({
-      success: false,
-      message: error.message
-    }, { status: 500 });
-  }
-}
     // Serve website files
     return env.ASSETS.fetch(request);
   }
-
-
-  
 };
