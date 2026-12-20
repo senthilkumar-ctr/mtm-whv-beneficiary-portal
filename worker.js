@@ -63,7 +63,71 @@ export default {
       }
     }
 
+    // Beneficiary registration API
+    if (url.pathname === "/api/register" && request.method === "POST") {
+      try {
+        const data = await request.json();
+
+        const fullName = String(data.fullName || "").trim();
+        const mobile = String(data.mobile || "").trim();
+        const aadhaarMasked = String(data.aadhaarMasked || "").trim();
+        const district = String(data.district || "").trim();
+        const scheme = String(data.scheme || "").trim();
+
+        if (!fullName) {
+          return Response.json({
+            success: false,
+            message: "Beneficiary name is required"
+          }, { status: 400 });
+        }
+
+        const applicationNumber =
+          "MTMWHV-" +
+          new Date().toISOString().slice(0, 10).replaceAll("-", "") +
+          "-" +
+          crypto.randomUUID().slice(0, 6).toUpperCase();
+
+        const result = await env.DB.prepare(`
+          INSERT INTO BeneficiaryApplications
+          (ApplicationNumber, FullName, AadhaarMasked, Mobile, District, Scheme, Status)
+          VALUES (?, ?, ?, ?, ?, ?, 'SUBMITTED')
+        `).bind(
+          applicationNumber,
+          fullName,
+          aadhaarMasked,
+          mobile,
+          district,
+          scheme
+        ).run();
+
+        const applicationID = result.meta.last_row_id;
+
+        await env.DB.prepare(`
+          INSERT INTO ApplicationStatusHistory
+          (ApplicationID, OldStatus, NewStatus, ChangedBy, Remarks)
+          VALUES (?, NULL, 'SUBMITTED', 'PUBLIC', 'Application submitted')
+        `).bind(applicationID).run();
+
+        return Response.json({
+          success: true,
+          message: "Application submitted successfully",
+          applicationID,
+          applicationNumber,
+          status: "SUBMITTED"
+        }, { status: 201 });
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, { status: 500 });
+      }
+    }
+
     // Serve website files
     return env.ASSETS.fetch(request);
   }
+
+
+  
 };
