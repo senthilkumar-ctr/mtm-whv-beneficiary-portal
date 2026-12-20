@@ -1,4 +1,13 @@
 
+/* =========================================================
+   MTM-WHV BENEFICIARY PORTAL
+   Cloudflare Worker + D1 + Google Drive OAuth
+   ========================================================= */
+
+// ---------------------------------------------------------
+// 1. MASKING HELPERS
+// ---------------------------------------------------------
+
 function maskAadhaar(value) {
   const digits = String(value || "").replace(/\D/g, "");
 
@@ -18,6 +27,10 @@ function maskRationCard(value) {
 
   return "XXXX XXXX " + card.slice(-4);
 }
+
+// ---------------------------------------------------------
+// 2. FAMILY MEMBER HELPER
+// ---------------------------------------------------------
 
 async function saveFamilyMembers(env, applicationID, familyMembers) {
   if (!Array.isArray(familyMembers)) {
@@ -47,13 +60,23 @@ async function saveFamilyMembers(env, applicationID, familyMembers) {
   }
 }
 
-// Convert Base64 key to bytes
+// ---------------------------------------------------------
+// 3. BASE64 HELPER
+// ---------------------------------------------------------
+
 function base64ToBytes(value) {
   const binary = atob(value);
-  return Uint8Array.from(binary, c => c.charCodeAt(0));
+
+  return Uint8Array.from(
+    binary,
+    character => character.charCodeAt(0)
+  );
 }
 
-// Encrypt Google refresh token using AES-GCM
+// ---------------------------------------------------------
+// 4. ENCRYPT GOOGLE REFRESH TOKEN
+// ---------------------------------------------------------
+
 async function encryptToken(token, secret) {
   const keyBytes = base64ToBytes(secret);
 
@@ -69,36 +92,160 @@ async function encryptToken(token, secret) {
     ["encrypt"]
   );
 
-  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const iv = crypto.getRandomValues(
+    new Uint8Array(12)
+  );
 
   const encrypted = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
+    {
+      name: "AES-GCM",
+      iv
+    },
     key,
     new TextEncoder().encode(token)
   );
 
-  const combined = new Uint8Array(iv.length + encrypted.byteLength);
+  const combined = new Uint8Array(
+    iv.length + encrypted.byteLength
+  );
+
   combined.set(iv);
   combined.set(new Uint8Array(encrypted), iv.length);
 
   let binary = "";
-  combined.forEach(byte => binary += String.fromCharCode(byte));
+
+  combined.forEach(byte => {
+    binary += String.fromCharCode(byte);
+  });
 
   return btoa(binary);
 }
 
+// ---------------------------------------------------------
+// 5. DECRYPT GOOGLE REFRESH TOKEN
+// ---------------------------------------------------------
+
+async function decryptToken(encryptedToken, secret) {
+  const keyBytes = base64ToBytes(secret);
+
+  if (keyBytes.length !== 32) {
+    throw new Error("Encryption key must be 32 bytes.");
+  }
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    "AES-GCM",
+    false,
+    ["decrypt"]
+  );
+
+  const combined = base64ToBytes(encryptedToken);
+
+  if (combined.length <= 12) {
+    throw new Error("Invalid encrypted token.");
+  }
+
+  const iv = combined.slice(0, 12);
+  const encrypted = combined.slice(12);
+
+  const decrypted = await crypto.subtle.decrypt(
+    {
+      name: "AES-GCM",
+      iv
+    },
+    key,
+    encrypted
+  );
+
+  return new TextDecoder().decode(decrypted);
+}
+
+// ---------------------------------------------------------
+// 6. GET GOOGLE ACCESS TOKEN
+// ---------------------------------------------------------
+
+async function getGoogleAccessToken(env) {
+  if (
+    !env.GOOGLE_CLIENT_ID ||
+    !env.GOOGLE_CLIENT_SECRET ||
+    !env.GOOGLE_TOKEN_ENCRYPTION_KEY
+  ) {
+    throw new Error("Google configuration is incomplete.");
+  }
+
+  const savedToken = await env.DB.prepare(`
+    SELECT RefreshTokenEncrypted
+    FROM GoogleOAuthTokens
+    ORDER BY TokenID DESC
+    LIMIT 1
+  `).first();
+
+  if (!savedToken) {
+    throw new Error("Google Drive is not authorized.");
+  }
+
+  const refreshToken = await decryptToken(
+    savedToken.RefreshTokenEncrypted,
+    env.GOOGLE_TOKEN_ENCRYPTION_KEY
+  );
+
+  const response = await fetch(
+    "https://oauth2.googleapis.com/token",
+    {
+      method: "POST",
+
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+
+      body: new URLSearchParams({
+        client_id: env.GOOGLE_CLIENT_ID,
+        client_secret: env.GOOGLE_CLIENT_SECRET,
+        refresh_token: refreshToken,
+        grant_type: "refresh_token"
+      })
+    }
+  );
+
+  const result = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      result.error_description ||
+      result.error ||
+      "Google access token request failed."
+    );
+  }
+
+  return result.access_token;
+}
+
+// ---------------------------------------------------------
+// 7. WORKER ROUTES
+// ---------------------------------------------------------
+
 export default {
+
   async fetch(request, env) {
+
     const url = new URL(request.url);
 
-    // Google OAuth authorization start
+    // -----------------------------------------------------
+    // GOOGLE OAUTH START
+    // -----------------------------------------------------
+
     if (url.pathname === "/api/google/oauth/start") {
+
       try {
-        if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_REDIRECT_URI) {
-          return Response.json({
-            success: false,
-            message: "Google OAuth settings are missing in Worker."
-          }, { status: 500 });
+
+        if (
+          !env.GOOGLE_CLIENT_ID ||
+          !env.GOOGLE_REDIRECT_URI
+        ) {
+          throw new Error(
+            "Google OAuth settings are missing in Worker."
+          );
         }
 
         const state = crypto.randomUUID();
@@ -112,62 +259,110 @@ export default {
           "https://accounts.google.com/o/oauth2/v2/auth"
         );
 
-        googleURL.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);
-        googleURL.searchParams.set("redirect_uri", env.GOOGLE_REDIRECT_URI);
-        googleURL.searchParams.set("response_type", "code");
-        googleURL.searchParams.set("scope", "https://www.googleapis.com/auth/drive");
-        googleURL.searchParams.set("access_type", "offline");
-        googleURL.searchParams.set("prompt", "consent");
-        googleURL.searchParams.set("state", state);
+        googleURL.searchParams.set(
+          "client_id",
+          env.GOOGLE_CLIENT_ID
+        );
 
-        return Response.redirect(googleURL.toString(), 302);
+        googleURL.searchParams.set(
+          "redirect_uri",
+          env.GOOGLE_REDIRECT_URI
+        );
+
+        googleURL.searchParams.set(
+          "response_type",
+          "code"
+        );
+
+        googleURL.searchParams.set(
+          "scope",
+          "https://www.googleapis.com/auth/drive"
+        );
+
+        googleURL.searchParams.set(
+          "access_type",
+          "offline"
+        );
+
+        googleURL.searchParams.set(
+          "prompt",
+          "consent"
+        );
+
+        googleURL.searchParams.set(
+          "state",
+          state
+        );
+
+        return Response.redirect(
+          googleURL.toString(),
+          302
+        );
 
       } catch (error) {
+
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
+
       }
     }
 
-    // Google OAuth callback
+    // -----------------------------------------------------
+    // GOOGLE OAUTH CALLBACK
+    // -----------------------------------------------------
+
     if (url.pathname === "/api/google/oauth/callback") {
+
       try {
+
         if (
           !env.GOOGLE_CLIENT_ID ||
           !env.GOOGLE_CLIENT_SECRET ||
           !env.GOOGLE_REDIRECT_URI ||
           !env.GOOGLE_TOKEN_ENCRYPTION_KEY
         ) {
-          throw new Error("Google OAuth configuration is incomplete.");
+          throw new Error(
+            "Google OAuth configuration is incomplete."
+          );
         }
 
         const code = url.searchParams.get("code");
         const state = url.searchParams.get("state");
 
         if (!code || !state) {
-          throw new Error("Authorization code or state is missing.");
+          throw new Error(
+            "Authorization code or state is missing."
+          );
         }
 
         const savedState = await env.DB.prepare(`
-          SELECT State FROM GoogleOAuthStates WHERE State = ?
+          SELECT State
+          FROM GoogleOAuthStates
+          WHERE State = ?
         `).bind(state).first();
 
         if (!savedState) {
-          throw new Error("Invalid or expired authorization state.");
+          throw new Error(
+            "Invalid or expired authorization state."
+          );
         }
 
         await env.DB.prepare(`
-          DELETE FROM GoogleOAuthStates WHERE State = ?
+          DELETE FROM GoogleOAuthStates
+          WHERE State = ?
         `).bind(state).run();
 
         const tokenResponse = await fetch(
           "https://oauth2.googleapis.com/token",
           {
             method: "POST",
+
             headers: {
               "Content-Type": "application/x-www-form-urlencoded"
             },
+
             body: new URLSearchParams({
               code,
               client_id: env.GOOGLE_CLIENT_ID,
@@ -199,94 +394,20 @@ export default {
           env.GOOGLE_TOKEN_ENCRYPTION_KEY
         );
 
-        async function decryptToken(encryptedToken, secret) {
-  const keyBytes = base64ToBytes(secret);
-
-  if (keyBytes.length !== 32) {
-    throw new Error("Encryption key must be 32 bytes.");
-  }
-
-  const key = await crypto.subtle.importKey(
-    "raw",
-    keyBytes,
-    "AES-GCM",
-    false,
-    ["decrypt"]
-  );
-
-
-
-async function getGoogleAccessToken(env) {
-  const savedToken = await env.DB.prepare(`
-    SELECT RefreshTokenEncrypted
-    FROM GoogleOAuthTokens
-    ORDER BY TokenID DESC
-    LIMIT 1
-  `).first();
-
-  if (!savedToken) {
-    throw new Error("Google Drive is not authorized.");
-  }
-
-  const refreshToken = await decryptToken(
-    savedToken.RefreshTokenEncrypted,
-    env.GOOGLE_TOKEN_ENCRYPTION_KEY
-  );
-
-  const response = await fetch(
-    "https://oauth2.googleapis.com/token",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: new URLSearchParams({
-        client_id: env.GOOGLE_CLIENT_ID,
-        client_secret: env.GOOGLE_CLIENT_SECRET,
-        refresh_token: refreshToken,
-        grant_type: "refresh_token"
-      })
-    }
-  );
-
-  const result = await response.json();
-
-  if (!response.ok) {
-    throw new Error(
-      result.error_description ||
-      result.error ||
-      "Google access token request failed."
-    );
-  }
-
-  return result.access_token;
-}
-
-          
-  const combined = base64ToBytes(encryptedToken);
-  const iv = combined.slice(0, 12);
-  const encrypted = combined.slice(12);
-
-  const decrypted = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv },
-    key,
-    encrypted
-  );
-
-  return new TextDecoder().decode(decrypted);
-}
-        
         await env.DB.prepare(`
           DELETE FROM GoogleOAuthTokens
         `).run();
 
         await env.DB.prepare(`
-          INSERT INTO GoogleOAuthTokens (RefreshTokenEncrypted)
+          INSERT INTO GoogleOAuthTokens
+          (RefreshTokenEncrypted)
           VALUES (?)
         `).bind(encryptedToken).run();
 
         return new Response(
-          "<h2>Google Drive authorization successful</h2><p>Your authorization token has been stored securely.</p><p>You may close this page.</p>",
+          "<h2>Google Drive authorization successful</h2>" +
+          "<p>Your authorization token has been stored securely.</p>" +
+          "<p>You may close this page.</p>",
           {
             headers: {
               "Content-Type": "text/html; charset=UTF-8",
@@ -296,6 +417,7 @@ async function getGoogleAccessToken(env) {
         );
 
       } catch (error) {
+
         return Response.json({
           success: false,
           message: error.message
@@ -305,25 +427,30 @@ async function getGoogleAccessToken(env) {
             "Cache-Control": "no-store"
           }
         });
+
       }
     }
 
+    // -----------------------------------------------------
+    // GOOGLE DRIVE CONNECTION TEST
+    // -----------------------------------------------------
 
-
-
-
-
-
-
-
-    
-    // Google Drive connection test
     if (url.pathname === "/api/google/drive-test") {
+
       try {
+
         const accessToken = await getGoogleAccessToken(env);
 
-        const response = await fetch(
-          "https://www.googleapis.com/drive/v3/files?pageSize=1&fields=files(id,name)",
+        if (!env.GOOGLE_DRIVE_FOLDER_ID) {
+          throw new Error(
+            "Google Drive folder ID is missing."
+          );
+        }
+
+        const folderResponse = await fetch(
+          "https://www.googleapis.com/drive/v3/files/" +
+          encodeURIComponent(env.GOOGLE_DRIVE_FOLDER_ID) +
+          "?fields=id,name,mimeType",
           {
             headers: {
               Authorization: `Bearer ${accessToken}`
@@ -331,52 +458,66 @@ async function getGoogleAccessToken(env) {
           }
         );
 
-        const result = await response.json();
+        const folder = await folderResponse.json();
 
-        if (!response.ok) {
+        if (!folderResponse.ok) {
           throw new Error(
-            result.error?.message || "Google Drive connection failed."
+            folder.error?.message ||
+            "Google Drive folder access failed."
+          );
+        }
+
+        if (folder.mimeType !== "application/vnd.google-apps.folder") {
+          throw new Error(
+            "Configured Google Drive ID is not a folder."
           );
         }
 
         return Response.json({
           success: true,
           message: "Google Drive connected successfully.",
-          accessibleFiles: result.files?.length || 0
+          folderName: folder.name,
+          folderAccessible: true
         });
 
       } catch (error) {
+
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
+
       }
     }
 
+    // -----------------------------------------------------
+    // API HEALTH CHECK
+    // -----------------------------------------------------
 
-
-
-
-
-
-
-
-
-    
-    // API health check
     if (url.pathname === "/api/health") {
+
       return Response.json({
         success: true,
-        message: "MTM-WHV API is running"
+        message: "MTM-WHV API is running",
+        timestamp: new Date().toISOString()
       });
+
     }
 
-    // D1 database connection test
+    // -----------------------------------------------------
+    // D1 DATABASE CONNECTION TEST
+    // -----------------------------------------------------
+
     if (url.pathname === "/api/db-test") {
+
       try {
-        const result = await env.DB.prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-        ).all();
+
+        const result = await env.DB.prepare(`
+          SELECT name
+          FROM sqlite_master
+          WHERE type = 'table'
+          ORDER BY name
+        `).all();
 
         return Response.json({
           success: true,
@@ -385,16 +526,23 @@ async function getGoogleAccessToken(env) {
         });
 
       } catch (error) {
+
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
+
       }
     }
 
-    // D1 database schema
+    // -----------------------------------------------------
+    // D1 DATABASE SCHEMA
+    // -----------------------------------------------------
+
     if (url.pathname === "/api/db-schema") {
+
       try {
+
         const tables = [
           "StaffUsers",
           "BeneficiaryApplications",
@@ -408,11 +556,13 @@ async function getGoogleAccessToken(env) {
         const schema = {};
 
         for (const table of tables) {
+
           const result = await env.DB.prepare(
             `PRAGMA table_info("${table}")`
           ).all();
 
           schema[table] = result.results;
+
         }
 
         return Response.json({
@@ -421,23 +571,47 @@ async function getGoogleAccessToken(env) {
         });
 
       } catch (error) {
+
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
+
       }
     }
 
-    // Beneficiary registration API
-    if (url.pathname === "/api/register" && request.method === "POST") {
+    // -----------------------------------------------------
+    // BENEFICIARY REGISTRATION API
+    // -----------------------------------------------------
+
+    if (
+      url.pathname === "/api/register" &&
+      request.method === "POST"
+    ) {
+
       try {
+
         const data = await request.json();
 
-        const fullName = String(data.fullName || "").trim();
-        const mobile = String(data.mobile || "").trim();
-        const aadhaarMasked = String(data.aadhaarMasked || "").trim();
-        const district = String(data.district || "").trim();
-        const scheme = String(data.scheme || "").trim();
+        const fullName = String(
+          data.fullName || ""
+        ).trim();
+
+        const mobile = String(
+          data.mobile || ""
+        ).trim();
+
+        const aadhaarMasked = String(
+          data.aadhaarMasked || ""
+        ).trim();
+
+        const district = String(
+          data.district || ""
+        ).trim();
+
+        const scheme = String(
+          data.scheme || ""
+        ).trim();
 
         if (!fullName) {
           return Response.json({
@@ -448,9 +622,13 @@ async function getGoogleAccessToken(env) {
 
         const applicationNumber =
           "MTMWHV-" +
-          new Date().toISOString().slice(0, 10).replaceAll("-", "") +
+          new Date().toISOString()
+            .slice(0, 10)
+            .replaceAll("-", "") +
           "-" +
-          crypto.randomUUID().slice(0, 6).toUpperCase();
+          crypto.randomUUID()
+            .slice(0, 6)
+            .toUpperCase();
 
         const result = await env.DB.prepare(`
           INSERT INTO BeneficiaryApplications
@@ -484,7 +662,11 @@ async function getGoogleAccessToken(env) {
             ChangedBy,
             Remarks
           )
-          VALUES (?, NULL, 'SUBMITTED', 'PUBLIC', 'Application submitted')
+          VALUES (
+            ?, NULL, 'SUBMITTED',
+            'PUBLIC',
+            'Application submitted'
+          )
         `).bind(applicationID).run();
 
         return Response.json({
@@ -496,16 +678,26 @@ async function getGoogleAccessToken(env) {
         }, { status: 201 });
 
       } catch (error) {
+
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
+
       }
     }
 
-    // Application tracking API
-    if (url.pathname === "/api/track" && request.method === "GET") {
+    // -----------------------------------------------------
+    // APPLICATION TRACKING API
+    // -----------------------------------------------------
+
+    if (
+      url.pathname === "/api/track" &&
+      request.method === "GET"
+    ) {
+
       try {
+
         const applicationNumber =
           url.searchParams.get("applicationNumber");
 
@@ -529,7 +721,6 @@ async function getGoogleAccessToken(env) {
         `).bind(applicationNumber.trim()).first();
 
         if (!result) {
-          
           return Response.json({
             success: false,
             message: "Application not found"
@@ -542,14 +733,20 @@ async function getGoogleAccessToken(env) {
         });
 
       } catch (error) {
+
         return Response.json({
           success: false,
           message: error.message
         }, { status: 500 });
+
       }
     }
 
-    // Serve website files
+    // -----------------------------------------------------
+    // SERVE WEBSITE FILES
+    // -----------------------------------------------------
+
     return env.ASSETS.fetch(request);
+
   }
 };
