@@ -4057,6 +4057,9 @@ async function handleSendLoginOtp(isResend = false) {
     btn.onclick = () => verifyApplicant(a.recordId, mobile);
     $('trackingResult').prepend(btn);
   };
+  window.openLoginModal = openLoginModal;
+window.showPublicDashboard = showPublicDashboard;
+window.showDistrictReport = showDistrictReport;
 })();
 </script>
 <script>
