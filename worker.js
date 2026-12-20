@@ -308,6 +308,61 @@ async function getGoogleAccessToken(env) {
       }
     }
 
+
+
+
+
+
+
+
+
+    
+    // Google Drive connection test
+    if (url.pathname === "/api/google/drive-test") {
+      try {
+        const accessToken = await getGoogleAccessToken(env);
+
+        const response = await fetch(
+          "https://www.googleapis.com/drive/v3/files?pageSize=1&fields=files(id,name)",
+          {
+            headers: {
+              Authorization: `Bearer ${accessToken}`
+            }
+          }
+        );
+
+        const result = await response.json();
+
+        if (!response.ok) {
+          throw new Error(
+            result.error?.message || "Google Drive connection failed."
+          );
+        }
+
+        return Response.json({
+          success: true,
+          message: "Google Drive connected successfully.",
+          accessibleFiles: result.files?.length || 0
+        });
+
+      } catch (error) {
+        return Response.json({
+          success: false,
+          message: error.message
+        }, { status: 500 });
+      }
+    }
+
+
+
+
+
+
+
+
+
+
+    
     // API health check
     if (url.pathname === "/api/health") {
       return Response.json({
